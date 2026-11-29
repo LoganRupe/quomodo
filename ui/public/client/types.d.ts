@@ -2021,6 +2021,8 @@ export interface ContainerListItem {
 }
 export type ListAllContainersResponse = ContainerListItem[];
 export declare enum StackServiceState {
+    /** A one-shot service is inactive, with no failed result or stopped timer. */
+    Idle = "Idle",
     Healthy = "Healthy",
     Unhealthy = "Unhealthy",
     Down = "Down",
@@ -2034,6 +2036,19 @@ export declare enum StackServiceState {
     Dead = "Dead",
     Unknown = "Unknown"
 }
+/** Selected systemd properties, without command lines or environment values. */
+export interface SystemdUnitStatus {
+    unit: string;
+    load_state: string;
+    active_state: string;
+    sub_state: string;
+    result: string;
+}
+export interface SystemdServiceStatus {
+    service: SystemdUnitStatus;
+    /** Installed or loaded timers that trigger this service. */
+    timers: SystemdUnitStatus[];
+}
 export interface StackService {
     stack_id: string;
     stack_name?: string;
@@ -2044,6 +2059,11 @@ export interface StackService {
     /** The container backing the unit, if found. */
     container?: ContainerListItem;
     state: StackServiceState;
+    /**
+     * Systemd status for a unit that runs and exits. Absent on older agents
+     * or when systemd could not be queried.
+     */
+    systemd?: SystemdServiceStatus;
     /** The container's usage, or for a pod, its members' summed. */
     usage?: ContainerUsage;
 }

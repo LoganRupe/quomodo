@@ -106,8 +106,22 @@ example an init container that exits.
 Quadlet runs a container with `--rm`, so a container a timer starts, like
 a nightly backup with `StartWithPod=false` and `Type=oneshot`, only exists
 while it runs. Between runs the Server's Containers tab doesn't list it,
-and the Stack lists its unit as Down. Add the unit to `ignore_units` so the
-stack still reads Running.
+and the Stack lists its unit as Idle when systemd reports no failure.
+Idle one-shot units do not make the stack unhealthy. This applies to
+`Type=oneshot` without `RemainAfterExit=yes`.
+
+The agent checks the service's systemd state and result, plus installed
+and loaded timers that trigger it. A failed run, missing service, or stopped
+or failed timer makes the stack unhealthy. The unit page shows the service
+result and each timer's state. A masked timer with the same name as the
+service also makes it unhealthy. Masking hides a timer's explicit `Unit=`
+target from systemd, so a masked timer with a different name cannot be
+associated with its service.
+
+A one-shot without a timer can also be Idle,
+for example a job started manually. Idle does not mean it has run before.
+If systemd cannot be queried, or the agent predates this support, the unit
+reports Unknown. `ignore_units` still excludes a unit from stack health.
 
 A deploy doesn't start a `Type=oneshot` unit, even when its file changed:
 its timer, or a unit that needs it, starts it, and the new file applies

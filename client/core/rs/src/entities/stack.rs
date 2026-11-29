@@ -490,6 +490,27 @@ pub struct QuadletUnit {
   pub runs_and_exits: bool,
 }
 
+/// Selected systemd properties, without command lines or environment values.
+#[typeshare]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SystemdUnitStatus {
+  pub unit: String,
+  pub load_state: String,
+  pub active_state: String,
+  pub sub_state: String,
+  pub result: String,
+}
+
+#[typeshare]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SystemdServiceStatus {
+  pub service: SystemdUnitStatus,
+  /// Installed or loaded timers that trigger this service.
+  pub timers: Vec<SystemdUnitStatus>,
+}
+
 #[typeshare]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -504,6 +525,10 @@ pub struct StackService {
   /// The container backing the unit, if found.
   pub container: Option<ContainerListItem>,
   pub state: StackServiceState,
+  /// Systemd status for a unit that runs and exits. Absent on older agents
+  /// or when systemd could not be queried.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub systemd: Option<SystemdServiceStatus>,
   /// The container's usage, or for a pod, its members' summed.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub usage: Option<ContainerUsage>,
@@ -525,6 +550,8 @@ pub struct StackService {
 )]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub enum StackServiceState {
+  /// A one-shot service is inactive, with no failed result or stopped timer.
+  Idle,
   Healthy,
   Unhealthy,
   Down,

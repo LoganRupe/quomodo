@@ -297,6 +297,20 @@ elif cmd == "usage":
         time.sleep(3)
     else:
         raise SystemExit("container usage never complete: %s" % json.dumps(last))
+elif cmd == "job-health":
+    expected_job, expected_stack, expected_timer = sys.argv[2:5]
+    last = None
+    for _ in range(30):
+        jobs = api("read", "ListStackServices", {"stack": STACK})
+        job = next((s for s in jobs if s["service"] == "nightly.container"), {})
+        state = api("read", "ListStacks", {"query": {"names": [STACK]}})[0]["info"]["state"]
+        timers = job.get("systemd", {}).get("timers", [])
+        last = {"job": job.get("state"), "stack": state, "timers": timers}
+        if job.get("state") == expected_job and state == expected_stack.lower() and any(t["unit"] == "nightly.timer" and expected_timer in (t["active_state"], t["load_state"]) for t in timers):
+            print(json.dumps(last))
+            break
+        time.sleep(2)
+    else: raise SystemExit("unexpected one-shot health: %r" % last)
 elif cmd == "services":
     print(json.dumps([(s["service"], s["state"]) for s in api("read", "ListStackServices", {"stack": STACK})]))
 elif cmd in ("DeployStack", "DeployStackIfChanged", "DestroyStack", "RestartStack", "StopStack"):
@@ -637,15 +651,49 @@ Exec=echo backup done
 [Service]
 Type=oneshot
 UNIT
+# A long interval leaves the test in control of when the backup runs.
+hexec sh -c 'cat > /usr/lib/systemd/system/nightly.timer <<"TIMER"
+[Unit]
+Description=Nightly backup test timer
+[Timer]
+OnActiveSec=1d
+Unit=nightly.service
+TIMER'
 publish "v8 nightly"
 $API DeployStackIfChanged || fail "a stack with a one-shot unit did not deploy"
 hexec journalctl -u nightly.service --no-pager | grep -q "backup done" && fail "the deploy ran the one-shot; its timer should"
+hexec systemctl start nightly.timer
+$API job-health Idle Running active
 $API deploy-services nightly.container || fail "a deploy naming the one-shot failed"
 hexec journalctl -u nightly.service --no-pager | grep -q "backup done" || fail "a deploy naming the one-shot did not run it"
 [ "$($API runs-and-exits)" = "nightly.container" ] || fail "Core does not mark nightly.container as a one-shot: $($API runs-and-exits)"
 $API start-services nightly.container
 [ "$(hexec journalctl -u nightly.service --no-pager | grep -c 'Finished nightly.service')" -ge 2 ] || fail "Run (StartStack on the unit) did not run the one-shot"
 hexec podman container exists e2e-nightly && fail "the one-shot's container outlived it"
+$API job-health Idle Running active
+hexec systemctl stop nightly.timer
+# Let systemd unload the stopped timer before the monitor checks it.
+sleep 3
+$API job-health Unhealthy Unhealthy inactive
+hexec systemctl mask --now nightly.timer
+sleep 3
+$API job-health Unhealthy Unhealthy masked
+hexec systemctl unmask nightly.timer
+hexec systemctl start nightly.timer
+$API job-health Idle Running active
+# Force a service failure without leaving a container to reveal it.
+hexec mkdir -p /etc/systemd/system/nightly.service.d
+hexec sh -c 'printf "[Service]\nExecStart=\nExecStart=/usr/bin/false\n" > /etc/systemd/system/nightly.service.d/fail.conf'
+hexec systemctl daemon-reload
+hexec systemctl start nightly.service && fail "the failing job succeeded"
+$API job-health Unhealthy Unhealthy active
+hexec rm /etc/systemd/system/nightly.service.d/fail.conf
+hexec systemctl daemon-reload
+hexec systemctl start nightly.service
+$API job-health Idle Running active
+hexec systemctl stop nightly.timer
+hexec rm /usr/lib/systemd/system/nightly.timer
+hexec systemctl daemon-reload
 hexec systemctl stop app.service
 hexec podman container exists e2e-app && fail "e2e-app container still exists after stop"
 # An image nothing uses, under two names.
@@ -664,6 +712,11 @@ $API DestroyStack
 hexec systemctl is-active web.service >/dev/null 2>&1 && fail "web.service still active after destroy"
 hexec systemctl is-active e2e-pod.service >/dev/null 2>&1 && fail "e2e-pod.service still active after destroy"
 hexec test ! -e /etc/containers/systemd/$STACK || fail "stack directory still present"
+for i in $(seq 1 30); do
+  [ "$($API state)" = "down" ] && break
+  sleep 2
+done
+[ "$($API state)" = "down" ] || fail "destroyed stack is not Down"
 echo "destroyed"
 
 log "11. a rootless agent deploys alice's stack"

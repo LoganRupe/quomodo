@@ -1,6 +1,7 @@
 use komodo_client::entities::{
   docker::container::ContainerListItem,
   server::PeripheryInformation,
+  stack::SystemdServiceStatus,
   stats::{SystemInformation, SystemStats},
 };
 use mogh_resolver::Resolve;
@@ -15,6 +16,9 @@ pub struct PollStatus {
   pub include_stats: bool,
   /// Include the container list
   pub include_containers: bool,
+  /// One-shot services whose state cannot be inferred from containers.
+  #[serde(default)]
+  pub services: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,4 +30,6 @@ pub struct PollStatusResponse {
   pub system_stats: Option<SystemStats>,
   /// Containers on the host, from `podman ps -a`
   pub containers: Option<Vec<ContainerListItem>>,
+  #[serde(default)]
+  pub services: Option<Vec<SystemdServiceStatus>>,
 }
