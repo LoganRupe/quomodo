@@ -1,7 +1,10 @@
 //! Thin wrappers over systemctl / journalctl for quadlet units. A rootless
 //! agent drives its own user's systemd with `--user`.
 
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+  collections::BTreeSet,
+  time::{Duration, Instant},
+};
 
 use command::{
   CommandOptions, run_komodo_standard_command, run_standard_command,
@@ -54,7 +57,7 @@ pub async fn systemctl(
   }
   let units = units
     .iter()
-    .map(|u| escape(u.into()))
+    .map(|u| escape(u.as_str().into()))
     .collect::<Vec<_>>()
     .join(" ");
   run_komodo_standard_command(
@@ -160,23 +163,26 @@ pub async fn service_status(
   if services.is_empty() {
     return Ok(Vec::new());
   }
-  let states = show_units(services).await?;
+  // One budget for every systemctl call in this poll, so a stalled
+  // systemd holds up the agent's status for at most this long.
+  let deadline = Instant::now() + Duration::from_secs(15);
+  let (states, _) = show_units(services, deadline).await;
   // Stopped timers can be unloaded, removing the service's TriggeredBy edge.
   let output = run_standard_command(
     &format!(
       "{} list-unit-files --type=timer --no-legend --no-pager",
       systemctl_cmd()
     ),
-    CommandOptions::default().timeout(Duration::from_secs(10)),
+    CommandOptions::default().timeout(remaining(deadline)),
   )
   .await;
-  anyhow::ensure!(
-    output.success(),
-    "systemctl list-unit-files failed"
-  );
+  // Without the list, only timers still loaded are found, but the
+  // services' own states still stand.
+  let listed = output.success();
   let mut names = output
     .stdout
     .lines()
+    .filter(|_| listed)
     .filter_map(|line| line.split_whitespace().next())
     .filter(|name| {
       name.ends_with(".timer") && !name.ends_with("@.timer")
@@ -185,8 +191,12 @@ pub async fn service_status(
     .collect::<BTreeSet<_>>();
   names
     .extend(states.iter().flat_map(|(_, triggers)| triggers.clone()));
-  let timers =
-    show_units(&names.into_iter().collect::<Vec<_>>()).await?;
+  // A timer whose status is missing can't be matched to its service,
+  // so its services can't be called healthy.
+  let (timers, shown) =
+    show_units(&names.into_iter().collect::<Vec<_>>(), deadline)
+      .await;
+  let timers_complete = listed && shown;
   Ok(
     states
       .into_iter()
@@ -200,6 +210,7 @@ pub async fn service_status(
         );
         SystemdServiceStatus {
           service,
+          timers_incomplete: !timers_complete,
           timers: names
             .into_iter()
             .map(|name| {
@@ -219,35 +230,76 @@ pub async fn service_status(
   )
 }
 
+fn remaining(deadline: Instant) -> Duration {
+  deadline.saturating_duration_since(Instant::now())
+}
+
+/// Statuses for the units systemctl reports, and whether it reported
+/// on every one asked for.
 async fn show_units(
   units: &[String],
-) -> anyhow::Result<Vec<(SystemdUnitStatus, Vec<String>)>> {
-  if units.is_empty() {
-    return Ok(Vec::new());
-  }
-  // systemctl expands glob patterns even when the shell argument is quoted.
-  anyhow::ensure!(
-    units.iter().all(|u| !u.is_empty()
-      && u.bytes().all(
-        |b| b.is_ascii_alphanumeric() || b"_-.:@\\".contains(&b)
-      )),
-    "Invalid systemd unit name"
-  );
+  deadline: Instant,
+) -> (Vec<(SystemdUnitStatus, Vec<String>)>, bool) {
+  // systemctl expands glob patterns even when the shell argument is
+  // quoted. Skip names it would expand; those units report no status.
+  let units = units
+    .iter()
+    .filter(|u| valid_unit_name(u))
+    .collect::<Vec<_>>();
   let mut states = Vec::new();
+  let mut complete = true;
   for chunk in units.chunks(128) {
-    let names = chunk
-      .iter()
-      .map(|u| escape(u.into()))
-      .collect::<Vec<_>>()
-      .join(" ");
-    let output = run_standard_command(
-      &format!("{} show --property=Id,LoadState,ActiveState,SubState,Result,TriggeredBy,Triggers -- {names}", systemctl_cmd()),
-      CommandOptions::default().timeout(Duration::from_secs(10)),
-    ).await;
-    anyhow::ensure!(output.success(), "systemctl show failed");
-    states.extend(parse_unit_status(&output.stdout));
+    match show_chunk(chunk, deadline).await {
+      Ok(chunk_states) => states.extend(chunk_states),
+      // systemctl refuses the whole call for one name it rejects. Ask
+      // for each alone and skip the ones it refuses; they report no
+      // status.
+      Err(_) if chunk.len() > 1 => {
+        for unit in chunk {
+          match show_chunk(std::slice::from_ref(unit), deadline).await
+          {
+            Ok(unit_states) => states.extend(unit_states),
+            Err(_) => complete = false,
+          }
+        }
+      }
+      Err(_) => complete = false,
+    }
   }
-  Ok(states)
+  (states, complete)
+}
+
+async fn show_chunk(
+  units: &[&String],
+  deadline: Instant,
+) -> anyhow::Result<Vec<(SystemdUnitStatus, Vec<String>)>> {
+  let timeout = remaining(deadline);
+  anyhow::ensure!(!timeout.is_zero(), "systemd status took too long");
+  let names = units
+    .iter()
+    .map(|u| escape(u.as_str().into()))
+    .collect::<Vec<_>>()
+    .join(" ");
+  let output = run_standard_command(
+    &format!("{} show --property=Id,LoadState,ActiveState,SubState,Result,TriggeredBy,Triggers -- {names}", systemctl_cmd()),
+    CommandOptions::default().timeout(timeout),
+  ).await;
+  anyhow::ensure!(output.success(), "systemctl show failed");
+  Ok(parse_unit_status(&output.stdout))
+}
+
+fn valid_unit_name(unit: &str) -> bool {
+  // A template without an instance, like backup@.service, has no state.
+  let template = unit.split_once('@').is_some_and(|(_, rest)| {
+    rest
+      .rsplit_once('.')
+      .is_none_or(|(instance, _)| instance.is_empty())
+  });
+  !unit.is_empty()
+    && !template
+    && unit
+      .bytes()
+      .all(|b| b.is_ascii_alphanumeric() || b"_-.:@\\".contains(&b))
 }
 
 fn parse_unit_status(
@@ -317,6 +369,11 @@ mod tests {
     assert_eq!(states[1].0.load_state, "not-found");
     assert!(states[1].0.result.is_empty());
     assert!(parse_unit_status("").is_empty());
+    assert!(valid_unit_name("backup@1.service"));
+    assert!(!valid_unit_name("nightly backup.service"));
+    assert!(!valid_unit_name("*.service"));
+    assert!(!valid_unit_name("backup@.service"));
+    assert!(valid_unit_name("backup@.prod.timer"));
     let timer = parse_unit_status(
       "Id=weekly.timer\nLoadState=loaded\nActiveState=inactive\nTriggers=backup.service\n",
     );
@@ -325,9 +382,5 @@ mod tests {
       "Id=backup.timer\nLoadState=masked\nActiveState=inactive\nTriggers=\n",
     );
     assert_eq!(masked[0].1, ["backup.service"]);
-    let custom = parse_unit_status(
-      "Id=weekly.timer\nLoadState=loaded\nActiveState=inactive\nTriggers=backup.service\n",
-    );
-    assert_eq!(custom[0].1, ["backup.service"]);
   }
 }

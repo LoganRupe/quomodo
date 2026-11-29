@@ -119,6 +119,7 @@ pub async fn update_server_stack_cache(
     );
 
     let current_state = monitored_stack_state(
+      stack.info.deployed_units.is_some(),
       &stack.config.ignore_units,
       &units,
       containers,
@@ -159,20 +160,23 @@ fn oneshot_state(
   if service.load_state == "not-found" {
     return Down;
   }
-  if service.load_state != "loaded" {
-    return Unknown;
+  // A masked service can't run.
+  if service.load_state == "masked" {
+    return Unhealthy;
   }
-  if service.active_state == "failed" {
+  // systemd resets Result when a run starts, so a failed result is the
+  // last run's, including while Restart= waits to retry it.
+  // exec-condition: ExecCondition= skipped the run, which is not a failure.
+  if service.active_state == "failed"
+    || !matches!(
+      service.result.as_str(),
+      "" | "success" | "exec-condition"
+    )
+  {
     return Unhealthy;
   }
   // Timers remain active while the service runs. A stopped timer means the
   // next backup will not happen, even if the last run succeeded.
-  if service.active_state == "inactive"
-    && !service.result.is_empty()
-    && service.result != "success"
-  {
-    return Unhealthy;
-  }
   if status.timers.iter().any(|timer| {
     matches!(timer.load_state.as_str(), "not-found" | "masked")
       || matches!(
@@ -182,15 +186,18 @@ fn oneshot_state(
   }) {
     return Unhealthy;
   }
-  if status.timers.iter().any(|timer| {
-    timer.load_state != "loaded" || timer.active_state != "active"
-  }) {
+  if service.load_state != "loaded"
+    || status.timers_incomplete
+    || status.timers.iter().any(|timer| {
+      timer.load_state != "loaded" || timer.active_state != "active"
+    })
+  {
     return Unknown;
   }
   match service.active_state.as_str() {
     "active" | "activating" | "reloading" | "deactivating" => Running,
     "inactive" => match service.result.as_str() {
-      "success" => Idle,
+      "success" | "exec-condition" => Idle,
       "" => Unknown,
       _ => Unhealthy,
     },
@@ -199,6 +206,7 @@ fn oneshot_state(
 }
 
 fn monitored_stack_state(
+  deployed: bool,
   ignore_units: &[String],
   units: &[QuadletUnit],
   containers: &[ContainerListItem],
@@ -224,10 +232,19 @@ fn monitored_stack_state(
   if jobs.is_empty() {
     return state;
   }
-  if services
-    .iter()
-    .filter(|service| !ignore_units.contains(&service.service))
-    .all(|service| service.state == StackServiceState::Down)
+  // DestroyStack clears deployed_units, and its missing services
+  // read Down, or Unknown from an agent without systemd status.
+  // While deployed, a missing job is Unhealthy instead.
+  if !deployed
+    && services
+      .iter()
+      .filter(|service| !ignore_units.contains(&service.service))
+      .all(|service| {
+        matches!(
+          service.state,
+          StackServiceState::Down | StackServiceState::Unknown
+        )
+      })
   {
     return StackState::Down;
   }
@@ -241,20 +258,30 @@ fn monitored_stack_state(
   }) {
     return StackState::Unhealthy;
   }
-  if jobs
-    .iter()
-    .any(|job| job.state == StackServiceState::Unknown)
-  {
-    return if state == StackState::Unhealthy {
-      state
-    } else {
-      StackState::Unknown
-    };
-  }
+  // A job with unknown status leaves the other units' state as it is.
   if regular.iter().any(|unit| {
     unit.kind.is_runnable() && !ignore_units.contains(&unit.file)
   }) {
-    state
+    // The container state only counts .container units, so Down from
+    // a stack without one says nothing about missing containers.
+    if state == StackState::Down
+      && regular.iter().any(|unit| {
+        unit.kind == QuadletKind::Container
+          && !ignore_units.contains(&unit.file)
+      })
+      && jobs
+        .iter()
+        .any(|job| job.state == StackServiceState::Running)
+    {
+      StackState::Unhealthy
+    } else {
+      state
+    }
+  } else if jobs
+    .iter()
+    .all(|job| job.state == StackServiceState::Unknown)
+  {
+    StackState::Unknown
   } else {
     StackState::Running
   }
@@ -694,6 +721,7 @@ mod tests {
           ..Default::default()
         })
         .collect(),
+      timers_incomplete: false,
     }
   }
 
@@ -711,6 +739,8 @@ mod tests {
       ("active", "success", Some("failed"), Unhealthy),
       ("inactive", "", Some("active"), Unknown),
       ("inactive", "success", Some(""), Unknown),
+      ("activating", "exit-code", Some("active"), Unhealthy),
+      ("inactive", "exec-condition", Some("active"), Idle),
     ] {
       assert_eq!(
         oneshot_state(Some(&job_status(active, result, timer))),
@@ -726,6 +756,19 @@ mod tests {
       job_status("inactive", "success", Some("inactive"));
     masked.timers[0].load_state = "masked".into();
     assert_eq!(oneshot_state(Some(&masked)), Unhealthy);
+    let mut masked_service = job_status("inactive", "success", None);
+    masked_service.service.load_state = "masked".into();
+    assert_eq!(oneshot_state(Some(&masked_service)), Unhealthy);
+    let mut stopped_timer =
+      job_status("inactive", "success", Some("inactive"));
+    stopped_timer.service.load_state = "error".into();
+    assert_eq!(oneshot_state(Some(&stopped_timer)), Unhealthy);
+    let mut incomplete =
+      job_status("inactive", "success", Some("active"));
+    incomplete.timers_incomplete = true;
+    assert_eq!(oneshot_state(Some(&incomplete)), Unknown);
+    incomplete.service.result = "exit-code".into();
+    assert_eq!(oneshot_state(Some(&incomplete)), Unhealthy);
   }
 
   #[tokio::test]
@@ -777,9 +820,10 @@ mod tests {
     )
     .await;
     assert_eq!(usage(&stack.id).await.state, StackState::Unhealthy);
+    // Without systemd status, the regular units decide.
     update_server_stack_cache(vec![stack.clone()], &running, None)
       .await;
-    assert_eq!(usage(&stack.id).await.state, StackState::Unknown);
+    assert_eq!(usage(&stack.id).await.state, StackState::Running);
     stack.config.ignore_units.push("nightly.container".into());
     update_server_stack_cache(
       vec![stack.clone()],
@@ -835,6 +879,54 @@ mod tests {
     )
     .await;
     assert_eq!(usage(&stack.id).await.state, StackState::Down);
+    // Destroyed, with an agent that reports no systemd status.
+    update_server_stack_cache(vec![stack.clone()], &[], None).await;
+    assert_eq!(usage(&stack.id).await.state, StackState::Down);
+    // A deployed one-shot-only stack whose service went missing.
+    stack.info.deployed_units = Some(stack.info.latest_units.clone());
+    update_server_stack_cache(
+      vec![stack.clone()],
+      &[],
+      Some(&missing),
+    )
+    .await;
+    assert_eq!(usage(&stack.id).await.state, StackState::Unhealthy);
+    update_server_stack_cache(vec![stack.clone()], &[], None).await;
+    assert_eq!(usage(&stack.id).await.state, StackState::Unknown);
+  }
+
+  #[tokio::test]
+  async fn unknown_jobs_defer_to_observed_units() {
+    let mut stack = stack("two-jobs", "a");
+    let mut nightly =
+      unit("nightly.container", QuadletKind::Container, "nightly");
+    nightly.runs_and_exits = true;
+    let mut weekly =
+      unit("weekly.container", QuadletKind::Container, "weekly");
+    weekly.runs_and_exits = true;
+    stack.info.latest_units = vec![nightly, weekly];
+    stack.info.deployed_units = Some(stack.info.latest_units.clone());
+    // weekly reports no status: nightly decides.
+    let idle = [job_status("inactive", "success", Some("active"))];
+    update_server_stack_cache(vec![stack.clone()], &[], Some(&idle))
+      .await;
+    assert_eq!(usage(&stack.id).await.state, StackState::Running);
+    // Regular units gone while a job runs is not Down.
+    stack.info.latest_units.push(unit(
+      "web.container",
+      QuadletKind::Container,
+      "web",
+    ));
+    stack.info.deployed_units = Some(stack.info.latest_units.clone());
+    let running =
+      [job_status("activating", "success", Some("active"))];
+    update_server_stack_cache(
+      vec![stack.clone()],
+      &[],
+      Some(&running),
+    )
+    .await;
+    assert_eq!(usage(&stack.id).await.state, StackState::Unhealthy);
   }
 
   #[tokio::test]
@@ -851,6 +943,14 @@ mod tests {
     let idle = [job_status("inactive", "success", None)];
     update_server_stack_cache(vec![stack.clone()], &[], Some(&idle))
       .await;
+    assert_eq!(usage(&stack.id).await.state, StackState::Down);
+    let running = [job_status("activating", "success", None)];
+    update_server_stack_cache(
+      vec![stack.clone()],
+      &[],
+      Some(&running),
+    )
+    .await;
     assert_eq!(usage(&stack.id).await.state, StackState::Down);
     stack.info.latest_units.remove(0);
     update_server_stack_cache(vec![stack.clone()], &[], Some(&idle))

@@ -509,6 +509,10 @@ pub struct SystemdServiceStatus {
   pub service: SystemdUnitStatus,
   /// Installed or loaded timers that trigger this service.
   pub timers: Vec<SystemdUnitStatus>,
+  /// systemd did not report on every timer, so one that triggers this
+  /// service may be missing from `timers`.
+  #[serde(default)]
+  pub timers_incomplete: bool,
 }
 
 #[typeshare]

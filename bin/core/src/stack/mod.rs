@@ -46,9 +46,50 @@ pub async fn stack_server(stack: &Stack) -> anyhow::Result<Server> {
 
 /// The deployed units if the stack has been deployed, otherwise the latest.
 pub fn units_of_stack(stack: &Stack) -> Vec<QuadletUnit> {
-  stack
-    .info
-    .deployed_units
-    .clone()
-    .unwrap_or_else(|| stack.info.latest_units.clone())
+  let Some(mut units) = stack.info.deployed_units.clone() else {
+    return stack.info.latest_units.clone();
+  };
+  // Units deployed before 0.8.1 were stored without runs_and_exits.
+  // Read it from the deployed files so an idle one-shot isn't Down
+  // until the next deploy.
+  if let Some(files) = &stack.info.deployed_contents {
+    for unit in units.iter_mut().filter(|unit| !unit.runs_and_exits) {
+      unit.runs_and_exits = files
+        .iter()
+        .find(|file| file.path == unit.file)
+        .and_then(|file| {
+          quadlet::unit::parse_unit(&file.path, &file.contents)
+        })
+        .is_some_and(|parsed| parsed.runs_and_exits());
+    }
+  }
+  units
+}
+
+#[cfg(test)]
+mod tests {
+  use komodo_client::entities::{
+    FileContents,
+    stack::{QuadletKind, QuadletUnit, Stack},
+  };
+
+  #[test]
+  fn units_deployed_before_runs_and_exits_read_it_from_their_files() {
+    let mut stack = Stack::default();
+    stack.info.deployed_units = Some(vec![QuadletUnit {
+      file: "nightly.container".into(),
+      kind: QuadletKind::Container,
+      service: "nightly.service".into(),
+      ..Default::default()
+    }]);
+    stack.info.deployed_contents = Some(vec![FileContents {
+      path: "nightly.container".into(),
+      contents:
+        "[Container]\nImage=busybox\n[Service]\nType=oneshot\n".into(),
+    }]);
+    assert!(super::units_of_stack(&stack)[0].runs_and_exits);
+    stack.info.deployed_contents.as_mut().unwrap()[0].contents =
+      "[Container]\nImage=busybox\n".into();
+    assert!(!super::units_of_stack(&stack)[0].runs_and_exits);
+  }
 }

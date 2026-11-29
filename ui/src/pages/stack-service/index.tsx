@@ -99,7 +99,10 @@ function StackServiceInner({
               </Text>
               {service.systemd.timers.map((timer) => (
                 <Text key={timer.unit}>
-                  Timer: {timer.unit}, {timer.active_state || "unknown"}
+                  Timer: {timer.unit},{" "}
+                  {timer.load_state && timer.load_state !== "loaded"
+                    ? timer.load_state
+                    : timer.active_state || "unknown"}
                   {timer.sub_state && ` (${timer.sub_state})`}
                 </Text>
               ))}

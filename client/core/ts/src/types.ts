@@ -2031,6 +2031,11 @@ export interface SystemdServiceStatus {
 	service: SystemdUnitStatus;
 	/** Installed or loaded timers that trigger this service. */
 	timers: SystemdUnitStatus[];
+	/**
+	 * systemd did not report on every timer, so one that triggers this
+	 * service may be missing from `timers`.
+	 */
+	timers_incomplete?: boolean;
 }
 
 export interface StackService {
