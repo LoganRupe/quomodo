@@ -17,6 +17,7 @@ export function stackServiceStateIntention(
     case Types.StackServiceState.Paused:
     case Types.StackServiceState.Created:
       return "Warning";
+    case Types.StackServiceState.Idle:
     case Types.StackServiceState.Down:
       return "Neutral";
     case Types.StackServiceState.Unknown:

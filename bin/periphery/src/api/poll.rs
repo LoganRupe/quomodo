@@ -53,6 +53,15 @@ impl Resolve<crate::api::Args> for PollStatus {
       system_info: stats_client.info.clone(),
       system_stats,
       containers,
+      services: match crate::systemd::service_status(&self.services)
+        .await
+      {
+        Ok(services) => Some(services),
+        Err(e) => {
+          warn!("Failed to read systemd service status | {e:#}");
+          None
+        }
+      },
     })
   }
 }

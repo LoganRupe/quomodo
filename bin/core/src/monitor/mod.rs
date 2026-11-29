@@ -167,10 +167,22 @@ pub fn refresh_server_cache(
       system_info,
       system_stats,
       mut containers,
+      services,
     } = match periphery
       .request(api::poll::PollStatus {
         include_stats: server.config.stats_monitoring,
         include_containers: true,
+        services: resources
+          .stacks
+          .iter()
+          .flat_map(crate::stack::units_of_stack)
+          .filter(|unit| {
+            unit.runs_and_exits && unit.kind.is_runnable()
+          })
+          .map(|unit| unit.service)
+          .collect::<HashSet<_>>()
+          .into_iter()
+          .collect(),
       })
       .await
     {
@@ -210,6 +222,7 @@ pub fn refresh_server_cache(
         resources::update_server_stack_cache(
           resources.stacks,
           containers,
+          services.as_deref(),
         )
         .await
       }

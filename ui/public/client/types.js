@@ -304,6 +304,8 @@ export var PortTypeEnum;
 })(PortTypeEnum || (PortTypeEnum = {}));
 export var StackServiceState;
 (function (StackServiceState) {
+    /** A one-shot service is inactive, with no failed result or stopped timer. */
+    StackServiceState["Idle"] = "Idle";
     StackServiceState["Healthy"] = "Healthy";
     StackServiceState["Unhealthy"] = "Unhealthy";
     StackServiceState["Down"] = "Down";

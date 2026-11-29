@@ -91,6 +91,23 @@ function StackServiceInner({
         <>
           {unit && <Text c="dimmed">{unit.kind}</Text>}
           {unit?.service && <Text ff="monospace">{unit.service}</Text>}
+          {service?.systemd && (
+            <>
+              <Text>
+                Service: {service.systemd.service.active_state || "unknown"}
+                {service.systemd.service.result && `, result: ${service.systemd.service.result}`}
+              </Text>
+              {service.systemd.timers.map((timer) => (
+                <Text key={timer.unit}>
+                  Timer: {timer.unit},{" "}
+                  {timer.load_state && timer.load_state !== "loaded"
+                    ? timer.load_state
+                    : timer.active_state || "unknown"}
+                  {timer.sub_state && ` (${timer.sub_state})`}
+                </Text>
+              ))}
+            </>
+          )}
           {serverId && (
             <>
               <ResourceLink type="Server" id={serverId} />

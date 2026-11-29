@@ -3,7 +3,8 @@ use std::collections::HashSet;
 use komodo_client::entities::{
   docker::container::{ContainerListItem, ContainerStateStatusEnum},
   stack::{
-    QuadletKind, Stack, StackService, StackServiceState, StackState,
+    QuadletKind, QuadletUnit, Stack, StackService, StackServiceState,
+    StackState, SystemdServiceStatus,
   },
   stats::StackUsage,
 };
@@ -25,6 +26,7 @@ use crate::{
 pub async fn update_server_stack_cache(
   stacks: Vec<Stack>,
   containers: &[ContainerListItem],
+  systemd: Option<&[SystemdServiceStatus]>,
 ) -> Vec<StackUsage> {
   let mut stack_usage = Vec::new();
   for stack in stacks {
@@ -44,24 +46,35 @@ pub async fn update_server_stack_cache(
         } else {
           None
         };
-        let state = match unit.kind {
-          QuadletKind::Container => container
-            .as_ref()
-            .map(|c| c.state.into())
-            .unwrap_or(StackServiceState::Down),
-          // Pods and kube units are judged by their member containers.
-          _ => {
-            let members =
-              pod_members(containers, &unit.name).collect::<Vec<_>>();
-            if members.is_empty() {
-              StackServiceState::Down
-            } else if members
+        let systemd = systemd
+          .and_then(|states| {
+            states
               .iter()
-              .all(|c| c.state == ContainerStateStatusEnum::Running)
-            {
-              StackServiceState::Running
-            } else {
-              StackServiceState::Unhealthy
+              .find(|status| status.service.unit == unit.service)
+          })
+          .cloned();
+        let state = if unit.runs_and_exits {
+          oneshot_state(systemd.as_ref())
+        } else {
+          match unit.kind {
+            QuadletKind::Container => container
+              .as_ref()
+              .map(|c| c.state.into())
+              .unwrap_or(StackServiceState::Down),
+            // Pods and kube units are judged by their member containers.
+            _ => {
+              let members = pod_members(containers, &unit.name)
+                .collect::<Vec<_>>();
+              if members.is_empty() {
+                StackServiceState::Down
+              } else if members
+                .iter()
+                .all(|c| c.state == ContainerStateStatusEnum::Running)
+              {
+                StackServiceState::Running
+              } else {
+                StackServiceState::Unhealthy
+              }
             }
           }
         };
@@ -79,6 +92,7 @@ pub async fn update_server_stack_cache(
           unit: unit.clone(),
           container,
           state,
+          systemd,
           usage,
         }
       })
@@ -104,10 +118,12 @@ pub async fn update_server_stack_cache(
         .filter(|c| stack_containers.contains(&container_key(c))),
     );
 
-    let current_state = get_stack_state_from_containers(
+    let current_state = monitored_stack_state(
+      stack.info.deployed_units.is_some(),
       &stack.config.ignore_units,
       &units,
       containers,
+      &services,
     );
 
     services.sort_by(|a, b| a.service.cmp(&b.service));
@@ -131,6 +147,144 @@ pub async fn update_server_stack_cache(
     .await;
   }
   stack_usage
+}
+
+fn oneshot_state(
+  status: Option<&SystemdServiceStatus>,
+) -> StackServiceState {
+  use StackServiceState::*;
+  let Some(status) = status else {
+    return Unknown;
+  };
+  let service = &status.service;
+  if service.load_state == "not-found" {
+    return Down;
+  }
+  // A masked service can't run.
+  if service.load_state == "masked" {
+    return Unhealthy;
+  }
+  // systemd resets Result when a run starts, so a failed result is the
+  // last run's, including while Restart= waits to retry it.
+  // exec-condition: ExecCondition= skipped the run, which is not a failure.
+  if service.active_state == "failed"
+    || !matches!(
+      service.result.as_str(),
+      "" | "success" | "exec-condition"
+    )
+  {
+    return Unhealthy;
+  }
+  // Timers remain active while the service runs. A stopped timer means the
+  // next backup will not happen, even if the last run succeeded.
+  if status.timers.iter().any(|timer| {
+    matches!(timer.load_state.as_str(), "not-found" | "masked")
+      || matches!(
+        timer.active_state.as_str(),
+        "failed" | "inactive" | "deactivating"
+      )
+  }) {
+    return Unhealthy;
+  }
+  if service.load_state != "loaded"
+    || status.timers_incomplete
+    || status.timers.iter().any(|timer| {
+      timer.load_state != "loaded" || timer.active_state != "active"
+    })
+  {
+    return Unknown;
+  }
+  match service.active_state.as_str() {
+    "active" | "activating" | "reloading" | "deactivating" => Running,
+    "inactive" => match service.result.as_str() {
+      "success" | "exec-condition" => Idle,
+      "" => Unknown,
+      _ => Unhealthy,
+    },
+    _ => Unknown,
+  }
+}
+
+fn monitored_stack_state(
+  deployed: bool,
+  ignore_units: &[String],
+  units: &[QuadletUnit],
+  containers: &[ContainerListItem],
+  services: &[StackService],
+) -> StackState {
+  let regular = units
+    .iter()
+    .filter(|unit| !unit.runs_and_exits)
+    .cloned()
+    .collect::<Vec<_>>();
+  let jobs = services
+    .iter()
+    .filter(|service| {
+      service.unit.runs_and_exits
+        && !ignore_units.contains(&service.service)
+    })
+    .collect::<Vec<_>>();
+  let state = get_stack_state_from_containers(
+    ignore_units,
+    &regular,
+    containers,
+  );
+  if jobs.is_empty() {
+    return state;
+  }
+  // DestroyStack clears deployed_units, and its missing services
+  // read Down, or Unknown from an agent without systemd status.
+  // While deployed, a missing job is Unhealthy instead.
+  if !deployed
+    && services
+      .iter()
+      .filter(|service| !ignore_units.contains(&service.service))
+      .all(|service| {
+        matches!(
+          service.state,
+          StackServiceState::Down | StackServiceState::Unknown
+        )
+      })
+  {
+    return StackState::Down;
+  }
+  if jobs.iter().any(|job| {
+    !matches!(
+      job.state,
+      StackServiceState::Idle
+        | StackServiceState::Running
+        | StackServiceState::Unknown
+    )
+  }) {
+    return StackState::Unhealthy;
+  }
+  // A job with unknown status leaves the other units' state as it is.
+  if regular.iter().any(|unit| {
+    unit.kind.is_runnable() && !ignore_units.contains(&unit.file)
+  }) {
+    // The container state only counts .container units, so Down from
+    // a stack without one says nothing about missing containers.
+    if state == StackState::Down
+      && regular.iter().any(|unit| {
+        unit.kind == QuadletKind::Container
+          && !ignore_units.contains(&unit.file)
+      })
+      && jobs
+        .iter()
+        .any(|job| job.state == StackServiceState::Running)
+    {
+      StackState::Unhealthy
+    } else {
+      state
+    }
+  } else if jobs
+    .iter()
+    .all(|job| job.state == StackServiceState::Unknown)
+  {
+    StackState::Unknown
+  } else {
+    StackState::Running
+  }
 }
 
 fn pod_members<'a>(
@@ -187,9 +341,7 @@ mod tests {
   use crate::{
     monitor::helpers::consume_stack_transition, state::History,
   };
-  use komodo_client::entities::{
-    stack::QuadletUnit, stats::ContainerUsage,
-  };
+  use komodo_client::entities::stats::ContainerUsage;
 
   fn stack(id: &str, server_id: &str) -> Stack {
     let mut stack = Stack {
@@ -271,7 +423,8 @@ mod tests {
     )
     .await;
     // A forced refresh lands before the alert loop reads it.
-    update_server_stack_cache(vec![stack("forced", "a")], &[]).await;
+    update_server_stack_cache(vec![stack("forced", "a")], &[], None)
+      .await;
     assert_eq!(
       get("forced").await,
       (StackState::Down, Some(StackState::Running))
@@ -292,7 +445,8 @@ mod tests {
       .await
       .unwrap();
     // A refresh sees Down after the alert loop read Stopped.
-    update_server_stack_cache(vec![stack("newer", "a")], &[]).await;
+    update_server_stack_cache(vec![stack("newer", "a")], &[], None)
+      .await;
     consume_stack_transition(&seen).await;
     // Running -> Stopped was alerted, Stopped -> Down is pending.
     assert_eq!(
@@ -315,7 +469,8 @@ mod tests {
       .await
       .unwrap();
     // The stack moves, and its new server sets a fresh baseline.
-    update_server_stack_cache(vec![stack("reset", "b")], &[]).await;
+    update_server_stack_cache(vec![stack("reset", "b")], &[], None)
+      .await;
     consume_stack_transition(&seen).await;
     assert_eq!(
       get("reset").await,
@@ -332,7 +487,8 @@ mod tests {
       Some(StackState::Running),
     )
     .await;
-    update_server_stack_cache(vec![stack("moved", "b")], &[]).await;
+    update_server_stack_cache(vec![stack("moved", "b")], &[], None)
+      .await;
     assert_eq!(
       get("moved").await,
       (StackState::Down, Some(StackState::Down))
@@ -455,9 +611,12 @@ mod tests {
         Some((Some(9.0), Some(9.0))),
       ),
     ];
-    let recorded =
-      update_server_stack_cache(vec![app_stack("sum")], &containers)
-        .await;
+    let recorded = update_server_stack_cache(
+      vec![app_stack("sum")],
+      &containers,
+      None,
+    )
+    .await;
     let status = usage("sum").await;
     let pod = status
       .services
@@ -505,6 +664,7 @@ mod tests {
     update_server_stack_cache(
       vec![app_stack("partial")],
       &containers,
+      None,
     )
     .await;
     let total = usage("partial").await.usage.unwrap();
@@ -528,7 +688,8 @@ mod tests {
       QuadletKind::Container,
       "systemd-web",
     )];
-    update_server_stack_cache(vec![stack.clone()], &containers).await;
+    update_server_stack_cache(vec![stack.clone()], &containers, None)
+      .await;
     assert!(usage("stale").await.usage.is_some());
     keep_server_stack_cache(vec![stack]).await;
     let status = usage("stale").await;
@@ -536,5 +697,267 @@ mod tests {
     assert!(status.usage.is_none());
     assert!(status.services.iter().all(|s| s.usage.is_none()
       && s.container.as_ref().is_none_or(|c| c.usage.is_none())));
+  }
+  fn job_status(
+    active: &str,
+    result: &str,
+    timer: Option<&str>,
+  ) -> SystemdServiceStatus {
+    use komodo_client::entities::stack::SystemdUnitStatus;
+    SystemdServiceStatus {
+      service: SystemdUnitStatus {
+        unit: "nightly.service".into(),
+        load_state: "loaded".into(),
+        active_state: active.into(),
+        result: result.into(),
+        ..Default::default()
+      },
+      timers: timer
+        .into_iter()
+        .map(|active| SystemdUnitStatus {
+          unit: "nightly.timer".into(),
+          load_state: "loaded".into(),
+          active_state: active.into(),
+          ..Default::default()
+        })
+        .collect(),
+      timers_incomplete: false,
+    }
+  }
+
+  #[test]
+  fn oneshot_health_checks_results_and_timers() {
+    use StackServiceState::*;
+    for (active, result, timer, expected) in [
+      ("inactive", "success", Some("active"), Idle),
+      ("inactive", "success", None, Idle),
+      ("activating", "success", Some("active"), Running),
+      ("deactivating", "success", Some("active"), Running),
+      ("failed", "exit-code", Some("active"), Unhealthy),
+      ("inactive", "exit-code", Some("active"), Unhealthy),
+      ("inactive", "success", Some("inactive"), Unhealthy),
+      ("active", "success", Some("failed"), Unhealthy),
+      ("inactive", "", Some("active"), Unknown),
+      ("inactive", "success", Some(""), Unknown),
+      ("activating", "exit-code", Some("active"), Unhealthy),
+      ("inactive", "exec-condition", Some("active"), Idle),
+    ] {
+      assert_eq!(
+        oneshot_state(Some(&job_status(active, result, timer))),
+        expected,
+        "{active}/{result}/{timer:?}"
+      );
+    }
+    assert_eq!(oneshot_state(None), Unknown);
+    let mut missing = job_status("inactive", "success", None);
+    missing.service.load_state = "not-found".into();
+    assert_eq!(oneshot_state(Some(&missing)), Down);
+    let mut masked =
+      job_status("inactive", "success", Some("inactive"));
+    masked.timers[0].load_state = "masked".into();
+    assert_eq!(oneshot_state(Some(&masked)), Unhealthy);
+    let mut masked_service = job_status("inactive", "success", None);
+    masked_service.service.load_state = "masked".into();
+    assert_eq!(oneshot_state(Some(&masked_service)), Unhealthy);
+    let mut stopped_timer =
+      job_status("inactive", "success", Some("inactive"));
+    stopped_timer.service.load_state = "error".into();
+    assert_eq!(oneshot_state(Some(&stopped_timer)), Unhealthy);
+    let mut incomplete =
+      job_status("inactive", "success", Some("active"));
+    incomplete.timers_incomplete = true;
+    assert_eq!(oneshot_state(Some(&incomplete)), Unknown);
+    incomplete.service.result = "exit-code".into();
+    assert_eq!(oneshot_state(Some(&incomplete)), Unhealthy);
+  }
+
+  #[tokio::test]
+  async fn idle_jobs_do_not_hide_failed_services_or_timers() {
+    let mut stack = stack("one-shot-health", "a");
+    let mut job =
+      unit("nightly.container", QuadletKind::Container, "nightly");
+    job.runs_and_exits = true;
+    stack.info.latest_units =
+      vec![unit("web.container", QuadletKind::Container, "web"), job];
+    let running = [container(
+      "web",
+      "web.service",
+      None,
+      ContainerStateStatusEnum::Running,
+      None,
+    )];
+    let idle = [job_status("inactive", "success", Some("active"))];
+    update_server_stack_cache(
+      vec![stack.clone()],
+      &running,
+      Some(&idle),
+    )
+    .await;
+    let status = usage(&stack.id).await;
+    assert_eq!(status.state, StackState::Running);
+    assert_eq!(status.services[0].state, StackServiceState::Idle);
+    assert_eq!(
+      status.services[0].systemd.as_ref().unwrap().timers[0].unit,
+      "nightly.timer"
+    );
+    update_server_stack_cache(vec![stack.clone()], &[], Some(&idle))
+      .await;
+    assert_eq!(usage(&stack.id).await.state, StackState::Down);
+    let failed = [job_status("failed", "exit-code", Some("active"))];
+    update_server_stack_cache(
+      vec![stack.clone()],
+      &running,
+      Some(&failed),
+    )
+    .await;
+    assert_eq!(usage(&stack.id).await.state, StackState::Unhealthy);
+    let stopped_timer =
+      [job_status("inactive", "success", Some("inactive"))];
+    update_server_stack_cache(
+      vec![stack.clone()],
+      &running,
+      Some(&stopped_timer),
+    )
+    .await;
+    assert_eq!(usage(&stack.id).await.state, StackState::Unhealthy);
+    // Without systemd status, the regular units decide.
+    update_server_stack_cache(vec![stack.clone()], &running, None)
+      .await;
+    assert_eq!(usage(&stack.id).await.state, StackState::Running);
+    stack.config.ignore_units.push("nightly.container".into());
+    update_server_stack_cache(
+      vec![stack.clone()],
+      &running,
+      Some(&failed),
+    )
+    .await;
+    assert_eq!(usage(&stack.id).await.state, StackState::Running);
+    stack.config.ignore_units.clear();
+    stack.info.latest_units.remove(0);
+    update_server_stack_cache(vec![stack.clone()], &[], Some(&idle))
+      .await;
+    assert_eq!(usage(&stack.id).await.state, StackState::Running);
+  }
+  #[tokio::test]
+  async fn missing_jobs_are_down_only_when_the_whole_stack_is_down() {
+    let mut stack = stack("missing-jobs", "a");
+    let mut job =
+      unit("nightly.container", QuadletKind::Container, "nightly");
+    job.runs_and_exits = true;
+    stack.info.latest_units =
+      vec![unit("web.container", QuadletKind::Container, "web"), job];
+    let mut missing = job_status("inactive", "success", None);
+    missing.service.load_state = "not-found".into();
+    let missing = [missing];
+    // DestroyStack clears deployed_units but retains latest_units.
+    update_server_stack_cache(
+      vec![stack.clone()],
+      &[],
+      Some(&missing),
+    )
+    .await;
+    assert_eq!(usage(&stack.id).await.state, StackState::Down);
+    let running = [container(
+      "web",
+      "web.service",
+      None,
+      ContainerStateStatusEnum::Running,
+      None,
+    )];
+    update_server_stack_cache(
+      vec![stack.clone()],
+      &running,
+      Some(&missing),
+    )
+    .await;
+    assert_eq!(usage(&stack.id).await.state, StackState::Unhealthy);
+    stack.info.latest_units.remove(0);
+    update_server_stack_cache(
+      vec![stack.clone()],
+      &[],
+      Some(&missing),
+    )
+    .await;
+    assert_eq!(usage(&stack.id).await.state, StackState::Down);
+    // Destroyed, with an agent that reports no systemd status.
+    update_server_stack_cache(vec![stack.clone()], &[], None).await;
+    assert_eq!(usage(&stack.id).await.state, StackState::Down);
+    // A deployed one-shot-only stack whose service went missing.
+    stack.info.deployed_units = Some(stack.info.latest_units.clone());
+    update_server_stack_cache(
+      vec![stack.clone()],
+      &[],
+      Some(&missing),
+    )
+    .await;
+    assert_eq!(usage(&stack.id).await.state, StackState::Unhealthy);
+    update_server_stack_cache(vec![stack.clone()], &[], None).await;
+    assert_eq!(usage(&stack.id).await.state, StackState::Unknown);
+  }
+
+  #[tokio::test]
+  async fn unknown_jobs_defer_to_observed_units() {
+    let mut stack = stack("two-jobs", "a");
+    let mut nightly =
+      unit("nightly.container", QuadletKind::Container, "nightly");
+    nightly.runs_and_exits = true;
+    let mut weekly =
+      unit("weekly.container", QuadletKind::Container, "weekly");
+    weekly.runs_and_exits = true;
+    stack.info.latest_units = vec![nightly, weekly];
+    stack.info.deployed_units = Some(stack.info.latest_units.clone());
+    // weekly reports no status: nightly decides.
+    let idle = [job_status("inactive", "success", Some("active"))];
+    update_server_stack_cache(vec![stack.clone()], &[], Some(&idle))
+      .await;
+    assert_eq!(usage(&stack.id).await.state, StackState::Running);
+    // Regular units gone while a job runs is not Down.
+    stack.info.latest_units.push(unit(
+      "web.container",
+      QuadletKind::Container,
+      "web",
+    ));
+    stack.info.deployed_units = Some(stack.info.latest_units.clone());
+    let running =
+      [job_status("activating", "success", Some("active"))];
+    update_server_stack_cache(
+      vec![stack.clone()],
+      &[],
+      Some(&running),
+    )
+    .await;
+    assert_eq!(usage(&stack.id).await.state, StackState::Unhealthy);
+  }
+
+  #[tokio::test]
+  async fn idle_jobs_do_not_override_kube_health_or_include_dependency_units()
+   {
+    let mut stack = stack("job-with-kube", "a");
+    let mut job =
+      unit("nightly.container", QuadletKind::Container, "nightly");
+    job.runs_and_exits = true;
+    let mut volume = unit("data.volume", QuadletKind::Volume, "data");
+    volume.runs_and_exits = true;
+    stack.info.latest_units =
+      vec![unit("app.kube", QuadletKind::Kube, "app"), job, volume];
+    let idle = [job_status("inactive", "success", None)];
+    update_server_stack_cache(vec![stack.clone()], &[], Some(&idle))
+      .await;
+    assert_eq!(usage(&stack.id).await.state, StackState::Down);
+    let running = [job_status("activating", "success", None)];
+    update_server_stack_cache(
+      vec![stack.clone()],
+      &[],
+      Some(&running),
+    )
+    .await;
+    assert_eq!(usage(&stack.id).await.state, StackState::Down);
+    stack.info.latest_units.remove(0);
+    update_server_stack_cache(vec![stack.clone()], &[], Some(&idle))
+      .await;
+    let status = usage(&stack.id).await;
+    assert_eq!(status.state, StackState::Running);
+    assert_eq!(status.services.len(), 1);
+    assert_eq!(status.services[0].state, StackServiceState::Idle);
   }
 }
