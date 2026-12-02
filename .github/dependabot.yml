@@ -16,6 +16,11 @@ updates:
       cargo:
         patterns: ["*"]
         update-types: [minor, patch]
+    ignore:
+      # mongodb 3 is built on bson 2; bson 3 alone doesn't compile.
+      # Drop this when a mongodb release moves to bson 3.
+      - dependency-name: bson
+        update-types: [version-update:semver-major]
   - package-ecosystem: npm
     directories: [/ui, /client/core/ts]
     schedule: { interval: monthly }
