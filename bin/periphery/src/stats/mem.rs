@@ -1,5 +1,5 @@
 /// Memory breakdown, all fields in bytes.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct MemBreakdown {
   /// Total physical memory.
   pub total: u64,
