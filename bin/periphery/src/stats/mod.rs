@@ -6,6 +6,7 @@ use komodo_client::entities::stats::{
   SystemProcess, SystemStats,
 };
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+use tracing::warn;
 
 use crate::{config::periphery_config, state::stats_client};
 
@@ -38,10 +39,21 @@ pub struct StatsClient {
   /// Cached system information
   pub info: SystemInformation,
 
-  // the handles used to get the stats
-  system: sysinfo::System,
-  disks: sysinfo::Disks,
-  networks: sysinfo::Networks,
+  // The handles used to get the stats. sysinfo returns an error
+  // when a source is unsupported on the platform; the agent then
+  // reports that source as empty instead of failing.
+  system: Option<sysinfo::System>,
+  disks: Option<sysinfo::Disks>,
+  networks: Option<sysinfo::Networks>,
+}
+
+fn or_warn<T>(
+  res: Result<T, sysinfo::Error>,
+  what: &str,
+) -> Option<T> {
+  res
+    .inspect_err(|e| warn!("Cannot read {what} for stats: {e}"))
+    .ok()
 }
 
 const BYTES_PER_GB: f64 = 1073741824.0;
@@ -50,15 +62,19 @@ const BYTES_PER_KB: f64 = 1024.0;
 
 impl Default for StatsClient {
   fn default() -> Self {
-    let system = sysinfo::System::new_all();
-    let disks = sysinfo::Disks::new_with_refreshed_list();
-    let networks = sysinfo::Networks::new_with_refreshed_list();
+    let system = or_warn(System::new_all(), "system");
+    let disks =
+      or_warn(sysinfo::Disks::new_with_refreshed_list(), "disks");
+    let networks = or_warn(
+      sysinfo::Networks::new_with_refreshed_list(),
+      "networks",
+    );
     let stats = SystemStats {
       polling_rate: periphery_config().stats_polling_rate,
       ..Default::default()
     };
     StatsClient {
-      info: get_system_information(&system),
+      info: get_system_information(system.as_ref()),
       system,
       disks,
       networks,
@@ -69,32 +85,44 @@ impl Default for StatsClient {
 
 impl StatsClient {
   fn refresh(&mut self) {
-    self.system.refresh_cpu_all();
-    self.system.refresh_memory();
-    self.system.refresh_processes_specifics(
-      ProcessesToUpdate::All,
-      true,
-      ProcessRefreshKind::everything().without_tasks(),
-    );
-    self.disks.refresh(true);
-    self.networks.refresh(true);
+    if let Some(system) = &mut self.system {
+      system.refresh_cpu_all();
+      system.refresh_memory();
+      system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::everything().without_tasks(),
+      );
+    }
+    if let Some(disks) = &mut self.disks {
+      disks.refresh(true);
+    }
+    if let Some(networks) = &mut self.networks {
+      networks.refresh(true);
+    }
   }
 
   pub fn get_system_stats(&self) -> SystemStats {
-    let memory = mem::read(&self.system);
+    let memory =
+      self.system.as_ref().map(mem::read).unwrap_or_default();
 
     let mut network_ingress_bytes: u64 = 0;
     let mut network_egress_bytes: u64 = 0;
 
-    for network in self.networks.values() {
+    for network in self.networks.iter().flat_map(|n| n.values()) {
       network_ingress_bytes += network.received();
       network_egress_bytes += network.transmitted();
     }
 
-    let load_avg = System::load_average();
+    let load_avg = or_warn(System::load_average(), "load average")
+      .unwrap_or_default();
 
     SystemStats {
-      cpu_perc: self.system.global_cpu_usage(),
+      cpu_perc: self
+        .system
+        .as_ref()
+        .map(System::global_cpu_usage)
+        .unwrap_or_default(),
       load_average: SystemLoadAverage {
         one: load_avg.one,
         five: load_avg.five,
@@ -105,8 +133,18 @@ impl StatsClient {
       mem_total_gb: memory.total as f64 / BYTES_PER_GB,
       mem_buff_cache_gb: memory.buff_cache as f64 / BYTES_PER_GB,
       mem_zfs_arc_gb: memory.zfs_arc as f64 / BYTES_PER_GB,
-      swap_total_gb: self.system.total_swap() as f64 / BYTES_PER_GB,
-      swap_used_gb: self.system.used_swap() as f64 / BYTES_PER_GB,
+      swap_total_gb: self
+        .system
+        .as_ref()
+        .map(System::total_swap)
+        .unwrap_or_default() as f64
+        / BYTES_PER_GB,
+      swap_used_gb: self
+        .system
+        .as_ref()
+        .map(System::used_swap)
+        .unwrap_or_default() as f64
+        / BYTES_PER_GB,
       network_ingress_bytes: network_ingress_bytes as f64,
       network_egress_bytes: network_egress_bytes as f64,
       disks: self.get_disks(),
@@ -120,8 +158,8 @@ impl StatsClient {
     let config = periphery_config();
     self
       .disks
-      .list()
       .iter()
+      .flat_map(|disks| disks.iter())
       .filter(|d| {
         if d.file_system() == "overlay" {
           return false;
@@ -160,8 +198,8 @@ impl StatsClient {
   pub fn get_processes(&self) -> Vec<SystemProcess> {
     let mut procs: Vec<_> = self
       .system
-      .processes()
       .iter()
+      .flat_map(|system| system.processes())
       .map(|(pid, p)| {
         let disk_usage = p.disk_usage();
         SystemProcess {
@@ -198,19 +236,17 @@ impl StatsClient {
 }
 
 fn get_system_information(
-  sys: &sysinfo::System,
+  sys: Option<&sysinfo::System>,
 ) -> SystemInformation {
   SystemInformation {
-    name: System::name(),
-    os: System::long_os_version(),
-    kernel: System::kernel_version(),
-    host_name: System::host_name(),
-    core_count: System::physical_core_count().map(|c| c as u32),
-    logical_core_count: Some(sys.cpus().len() as u32),
+    name: System::name().ok(),
+    os: System::long_os_version().ok(),
+    kernel: System::kernel_version().ok(),
+    host_name: System::host_name().ok(),
+    core_count: System::physical_core_count().ok().map(|c| c as u32),
+    logical_core_count: sys.map(|sys| sys.cpus().len() as u32),
     cpu_brand: sys
-      .cpus()
-      .iter()
-      .next()
+      .and_then(|sys| sys.cpus().first())
       .map(|cpu| cpu.brand().to_string())
       .unwrap_or_default(),
     cpu_arch: System::cpu_arch(),
