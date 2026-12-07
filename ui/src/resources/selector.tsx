@@ -67,7 +67,7 @@ export default function ResourceSelector({
     `List${type}s`,
     {
       query: { templates, terms },
-      limit: 10,
+      limit: 0,
     },
     // Keep the previous options visible while the
     // next search fetches, to prevent flashing.
