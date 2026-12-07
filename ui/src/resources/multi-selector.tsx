@@ -7,8 +7,8 @@ import { UsableResource } from ".";
 import { fmtResourceType } from "@/lib/formatting";
 
 /**
- * Multi select over resource names, using server side term search
- * with `limit: 10` instead of pulling the full resource list.
+ * Multi select over resource names, using server side term search.
+ * `limit: 0` lists every match, not just the first page.
  */
 export default function ResourceMultiSelector({
   type,
@@ -29,7 +29,7 @@ export default function ResourceMultiSelector({
   const resources =
     useRead(
       `List${type}s`,
-      { query: { templates, terms }, limit: 10 },
+      { query: { templates, terms }, limit: 0 },
       // Keep the previous options visible while the
       // next search fetches, to prevent flashing.
       { placeholderData: keepPreviousData },
