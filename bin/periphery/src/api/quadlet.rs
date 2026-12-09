@@ -185,6 +185,23 @@ impl Resolve<crate::api::Args> for DeployStack {
         .join("\n"),
     ));
 
+    let mismatches =
+      ::quadlet::unit::build_tag_mismatches(&prepared.units);
+    if !mismatches.is_empty() {
+      res.logs.push(Log::simple(
+        "Build Image References",
+        mismatches
+          .iter()
+          .map(|(container, build)| {
+            format!(
+              "WARNING: {container} names the image {build} makes by its tag. Quadlet only builds the image before starting the container when Image= names the unit, so use Image={build}. The tag is not pulled."
+            )
+          })
+          .collect::<Vec<_>>()
+          .join("\n"),
+      ));
+    }
+
     let previous = match state::load(&stack.name).await {
       Ok(p) => p,
       Err(e) => {
@@ -211,10 +228,7 @@ impl Resolve<crate::api::Args> for DeployStack {
     }
     if stack.config.auto_pull {
       for u in prepared.units.iter().filter(|u| {
-        u.unit.kind == QuadletKind::Container
-          && !u.unit.image.is_empty()
-          && !u.unit.image.ends_with(".image")
-          && !u.unit.image.ends_with(".build")
+        ::quadlet::unit::should_pull(&u.unit, &prepared.units)
       }) {
         let log = podman::pull(&u.unit.image).await;
         let ok = log.success;
@@ -388,12 +402,10 @@ impl Resolve<crate::api::Args> for PullStack {
       ));
       return Ok(res);
     }
-    for u in selected.into_iter().filter(|u| {
-      u.unit.kind == QuadletKind::Container
-        && !u.unit.image.is_empty()
-        && !u.unit.image.ends_with(".image")
-        && !u.unit.image.ends_with(".build")
-    }) {
+    for u in selected
+      .into_iter()
+      .filter(|u| ::quadlet::unit::should_pull(&u.unit, &units))
+    {
       res.logs.push(podman::pull(&u.unit.image).await);
     }
     if res.logs.is_empty() {

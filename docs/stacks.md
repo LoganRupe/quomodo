@@ -132,6 +132,13 @@ Either waits for the run to finish and fails if it fails. A one-shot
 with `RemainAfterExit=yes`, such as an init container other units wait
 on, restarts like any other unit.
 
+A container that runs the image a `.build` makes must say
+`Image=<name>.build`, not the build's `ImageTag=`. Quadlet only builds the
+image before starting the container when `Image=` names the `.build`
+unit. With the tag instead, nothing builds it, and a deploy logs a
+warning that says which line to change. Auto pull and Pull never pull a
+`localhost/` image or the tag a `.build` in the stack makes.
+
 Pruning images, by hand or with the Server's Auto Prune Images, keeps every
 image a unit under the quadlet directory names: a `.container`'s `Image=`,
 an `.image`'s `Image=` and the tag a `.build` makes. The image is still
