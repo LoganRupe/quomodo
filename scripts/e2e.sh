@@ -33,6 +33,9 @@
 #      restarts its container, and nothing else
 #   8. a changed binary file in the build context does the same
 #   9. a changed file the build's .containerignore excludes does not rebuild
+#  9a. a container whose Image= is a .build's tag instead of the .build file
+#      deploys with auto pull on: the tag is not pulled and the deploy warns
+#      to use Image=<name>.build
 #  9b. a Type=oneshot unit deploys without running, and runs when a deploy
 #      names it or StartStack (the unit's Run) names it; PruneImages keeps its image and
 #      a stopped unit's, neither having a container, and removes an image
@@ -320,6 +323,16 @@ elif cmd in ("DeployStack", "DeployStackIfChanged", "DestroyStack", "RestartStac
         for l in u["logs"]:
             if not l["success"]: print("--", l["stage"], "\n", l["stdout"][-1500:], "\n", l["stderr"][-1500:])
         raise SystemExit(cmd + " failed")
+elif cmd == "deploy-stage":
+    # DeployStack, then print its stages and the text of the stage named.
+    u = execute("DeployStack", {"stack": STACK, "services": []})
+    print(json.dumps({"success": u["success"], "stages": [(l["stage"], l["success"]) for l in u["logs"]]}))
+    for l in u["logs"]:
+        if l["stage"] == sys.argv[2]: print(l["stdout"])
+    if not u["success"]:
+        for l in u["logs"]:
+            if not l["success"]: print("--", l["stage"], "\n", l["stdout"][-1500:], "\n", l["stderr"][-1500:])
+        raise SystemExit("DeployStack failed")
 elif cmd == "busy-skip":
     # DeployStackIfChanged on a stack that is mid deploy reports it skipped
     # instead of queueing a second DeployStack.
@@ -639,6 +652,38 @@ $API DeployStackIfChanged
 [ "$(hexec podman inspect -f '{{.Id}}' e2e-app)" = "$APP_ID_BEFORE" ] || fail "app was rebuilt for an ignored file"
 hexec podman exec e2e-app test ! -e /app/README.md || fail "README.md is in the image despite .containerignore"
 echo "app untouched"
+
+log "9a. a container naming a .build's tag is not pulled, and the deploy warns"
+# Image= the tag instead of Image=tagref.build: quadlet won't build it first,
+# and podman can't pull a localhost/ tag. A one-shot, so the deploy doesn't
+# start it against an image that may not exist yet.
+TAGREF="env E2E_STACK=e2e-tagref E2E_RUN_DIR=tagref $API"
+mkdir -p "$WORK/git/work/tagref/ctx"
+printf 'FROM docker.io/library/alpine:3.20\nCMD ["true"]\n' > "$WORK/git/work/tagref/ctx/Containerfile"
+cat > "$WORK/git/work/tagref/tagref.build" <<UNIT
+[Build]
+ImageTag=localhost/e2e-tagref:latest
+SetWorkingDirectory=ctx
+File=ctx/Containerfile
+UNIT
+cat > "$WORK/git/work/tagref/tagref.container" <<UNIT
+[Container]
+Image=localhost/e2e-tagref:latest
+ContainerName=e2e-tagref
+Exec=echo tagref ran
+[Service]
+Type=oneshot
+UNIT
+publish "tagref"
+$TAGREF create-stack >/dev/null
+TAGREF_OUT=$($TAGREF deploy-stage "Build Image References") || { echo "$TAGREF_OUT" | tail -20; fail "a stack whose container names a .build's tag did not deploy"; }
+echo "$TAGREF_OUT" | head -1
+echo "$TAGREF_OUT" | head -1 | grep -q '"Pull Image"' && { echo "$TAGREF_OUT"; fail "the deploy pulled an image the stack's .build makes"; }
+echo "$TAGREF_OUT" | grep -q '"Build Image References", true' || { echo "$TAGREF_OUT"; fail "no Build Image References stage"; }
+echo "$TAGREF_OUT" | grep -q "^WARNING: \(.*/\)\?tagref.container names the image tagref.build makes by its tag.*use Image=tagref.build" || { echo "$TAGREF_OUT"; fail "the warning does not name the container and Image=tagref.build"; }
+hexec test -f /etc/containers/systemd/e2e-tagref/tagref.container || fail "tagref.container was not installed"
+$TAGREF DestroyStack >/dev/null
+echo "no pull, warned: $(echo "$TAGREF_OUT" | grep -o '^WARNING: .* by its tag')"
 
 log "9b. a one-shot unit runs only when named, and pruning keeps the images of units with no container"
 # A timer-started backup: Type=oneshot, inactive once it has run. Quadlet
