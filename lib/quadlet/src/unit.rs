@@ -404,6 +404,71 @@ pub fn start_timeout<'a>(
     .fold(floor, Duration::max)
 }
 
+/// Whether a deploy or PullStack should `podman pull` this unit's image.
+/// Only a `.container` with a plain image reference, and never one that
+/// can't come from a registry: a `localhost/` image, or the tag a `.build`
+/// in `units` makes. The second catches `Image=<tag>` written where
+/// `Image=<name>.build` was meant; the pull would fail and stop the deploy.
+pub fn should_pull(unit: &QuadletUnit, units: &[ParsedUnit]) -> bool {
+  unit.kind == QuadletKind::Container
+    && !unit.image.is_empty()
+    && !unit.image.ends_with(".image")
+    && !unit.image.ends_with(".build")
+    && !unit.image.trim().starts_with("localhost/")
+    && build_making(&unit.image, units).is_none()
+}
+
+/// `(container file, build file)` for each `.container` whose `Image=` is
+/// the tag a `.build` in the stack makes rather than the `.build` itself.
+/// Quadlet only builds the image first when `Image=` names the `.build`.
+pub fn build_tag_mismatches(
+  units: &[ParsedUnit],
+) -> Vec<(String, String)> {
+  units
+    .iter()
+    .filter(|u| u.unit.kind == QuadletKind::Container)
+    .filter_map(|u| {
+      let build = build_making(&u.unit.image, units)?;
+      Some((u.unit.file.clone(), base_name(&build.file).to_string()))
+    })
+    .collect()
+}
+
+/// The `.build` unit whose image tag is `image`, if any.
+fn build_making<'a>(
+  image: &str,
+  units: &'a [ParsedUnit],
+) -> Option<&'a QuadletUnit> {
+  if image.is_empty() {
+    return None;
+  }
+  let image = normalize_image(image);
+  units.iter().map(|u| &u.unit).find(|u| {
+    u.kind == QuadletKind::Build && normalize_image(&u.name) == image
+  })
+}
+
+/// An image reference as podman stores a local build: a name with no
+/// registry gets `localhost/`, and no tag or digest means `:latest`.
+fn normalize_image(image: &str) -> String {
+  let image = image.trim();
+  let (first, _) = image.split_once('/').unwrap_or(("", image));
+  let has_registry = first == "localhost"
+    || first.contains('.')
+    || first.contains(':');
+  let name = if has_registry {
+    image.to_string()
+  } else {
+    format!("localhost/{image}")
+  };
+  let last = name.rsplit('/').next().unwrap_or_default();
+  if last.contains(':') || last.contains('@') {
+    name
+  } else {
+    format!("{name}:latest")
+  }
+}
+
 /// Unit files the stack's units reference (`Network=x.network`,
 /// `Pod=`, `Volume=x.volume`, `Image=x.image` / `.build`) that the stack
 /// does not have itself: another stack on the host must provide them.
@@ -551,6 +616,65 @@ pub fn name_collisions<'a>(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  fn stack(files: &[(&str, &str)]) -> Vec<ParsedUnit> {
+    files
+      .iter()
+      .map(|(name, contents)| parse_unit(name, contents).unwrap())
+      .collect()
+  }
+
+  #[test]
+  fn pulls_only_images_a_registry_can_serve() {
+    let units = stack(&[
+      ("web.build", "[Build]\nImageTag=localhost/web:alpine\n"),
+      ("plain.build", "[Build]\nFile=Containerfile\n"),
+      ("short.build", "[Build]\nImageTag=short\n"),
+      ("a.container", "[Container]\nImage=localhost/web:alpine\n"),
+      ("b.container", "[Container]\nImage=localhost/plain\n"),
+      ("c.container", "[Container]\nImage=short:latest\n"),
+      ("d.container", "[Container]\nImage=web.build\n"),
+      ("e.container", "[Container]\nImage=db.image\n"),
+      ("f.container", "[Container]\nImage=localhost/other\n"),
+      (
+        "g.container",
+        "[Container]\nImage=docker.io/library/nginx\n",
+      ),
+      ("h.container", "[Container]\nImage=nginx:alpine\n"),
+      (
+        "i.container",
+        "[Container]\nImage=registry.example.com:5000/web:alpine\n",
+      ),
+    ]);
+    let pulled = units
+      .iter()
+      .filter(|u| should_pull(&u.unit, &units))
+      .map(|u| u.unit.file.as_str())
+      .collect::<Vec<_>>();
+    assert_eq!(
+      pulled,
+      vec!["g.container", "h.container", "i.container"]
+    );
+  }
+
+  #[test]
+  fn flags_a_container_naming_a_build_tag() {
+    let units = stack(&[
+      ("web.build", "[Build]\nImageTag=localhost/web:alpine\n"),
+      ("plain.build", "[Build]\nFile=Containerfile\n"),
+      ("a.container", "[Container]\nImage=localhost/web:alpine\n"),
+      ("b.container", "[Container]\nImage=localhost/plain:latest\n"),
+      ("c.container", "[Container]\nImage=web.build\n"),
+      ("d.container", "[Container]\nImage=localhost/web:other\n"),
+    ]);
+    assert_eq!(
+      build_tag_mismatches(&units),
+      vec![
+        ("a.container".to_string(), "web.build".to_string()),
+        ("b.container".to_string(), "plain.build".to_string()),
+      ]
+    );
+  }
 
   #[test]
   fn reads_oneshot_from_the_last_type() {
