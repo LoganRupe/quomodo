@@ -37,6 +37,12 @@ pub struct DeployStack {
   /// Note. For Swarm mode Stacks, this field is not supported and will be ignored.
   #[serde(default)]
   pub services: Vec<String>,
+  /// Rebuild every `.build` in scope without podman's layer cache, so
+  /// steps like `apk upgrade` run again. Containers using a rebuilt image
+  /// restart only if the image changed.
+  #[serde(default)]
+  #[arg(long)]
+  pub no_cache: bool,
 }
 
 //
@@ -80,6 +86,12 @@ pub struct BatchDeployStack {
   /// If empty, skips tag filtering.
   #[serde(default)]
   pub tags: Vec<String>,
+  /// Rebuild every `.build` in scope without podman's layer cache, so
+  /// steps like `apk upgrade` run again. Containers using a rebuilt image
+  /// restart only if the image changed.
+  #[serde(default)]
+  #[arg(long)]
+  pub no_cache: bool,
 }
 
 //

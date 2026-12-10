@@ -48,6 +48,7 @@ impl Resolve<crate::api::Args> for DeployStack {
       secrets,
       mut replacers,
       services,
+      no_cache,
     } = self;
 
     let mut res = DeployStackResponse::default();
@@ -268,7 +269,15 @@ impl Resolve<crate::api::Args> for DeployStack {
     // 5. Plan, secrets, files, apply.
     // Secrets go first: a failed secret leaves the quadlet directory untouched,
     // so nothing can start against a secret that does not exist.
-    let plan = deploy::plan(&prepared, previous.as_ref(), &services);
+    let plan =
+      deploy::plan(&prepared, previous.as_ref(), &services, no_cache);
+    let collisions = deploy::drop_in_collisions(&plan);
+    if !collisions.is_empty() {
+      res
+        .logs
+        .push(Log::error("Rebuild Images", collisions.join("\n")));
+      return Ok(res);
+    }
     if let Err(e) = deploy::create_secrets(
       &prepared,
       previous.as_ref(),
@@ -567,6 +576,26 @@ async fn stack_container_names(
     ));
   }
   Ok(names)
+}
+
+impl Resolve<crate::api::Args> for InspectBuildImages {
+  async fn resolve(
+    self,
+    _: &crate::api::Args,
+  ) -> anyhow::Result<
+    Vec<komodo_client::entities::stack::StackBuildImage>,
+  > {
+    let mut images = self.images;
+    for image in &mut images {
+      if let Some((id, created)) =
+        podman::image_created(&image.image).await
+      {
+        image.id = Some(id);
+        image.created = created;
+      }
+    }
+    Ok(images)
+  }
 }
 
 impl Resolve<crate::api::Args> for GetStackLog {

@@ -1692,6 +1692,11 @@ export interface QuadletUnit {
      * backup a timer starts. A deploy doesn't start it unless named.
      */
     runs_and_exits?: boolean;
+    /**
+     * For `.build` units, every `ImageTag=`, in order. `name` is the first,
+     * or `localhost/{stem}` when there is none.
+     */
+    tags?: string[];
 }
 export interface StackInfo {
     /** Deployed short commit hash, or null. */
@@ -2430,6 +2435,18 @@ export interface ServerListItemInfo {
 }
 export type ServerListItem = ResourceListItem<ServerListItemInfo>;
 export type ListServersResponse = ServerListItem[];
+/** The image a stack's `.build` unit makes, as its Server has it. */
+export interface StackBuildImage {
+    /** The unit file, eg `app.build` */
+    file: string;
+    /** The image tag it makes: its `ImageTag=`, else `localhost/<name>`. */
+    image: string;
+    /** The image ID, if the Server has the image. */
+    id?: string;
+    /** When the image was built, unix ms. */
+    created?: I64;
+}
+export type ListStackBuildImagesResponse = StackBuildImage[];
 export type ListStackServicesResponse = StackService[];
 export declare enum StackState {
     /** The stack is currently re/deploying */
@@ -2671,6 +2688,12 @@ export interface BatchDeployStack {
      * If empty, skips tag filtering.
      */
     tags?: string[];
+    /**
+     * Rebuild every `.build` in scope without podman's layer cache, so
+     * steps like `apk upgrade` run again. Containers using a rebuilt image
+     * restart only if the image changed.
+     */
+    no_cache?: boolean;
 }
 /** Deploys multiple Stacks if changed in parallel that match pattern. Response: [BatchExecutionResponse]. */
 export interface BatchDeployStackIfChanged {
@@ -3229,6 +3252,12 @@ export interface DeployStack {
      * Note. For Swarm mode Stacks, this field is not supported and will be ignored.
      */
     services?: string[];
+    /**
+     * Rebuild every `.build` in scope without podman's layer cache, so
+     * steps like `apk upgrade` run again. Containers using a rebuilt image
+     * restart only if the image changed.
+     */
+    no_cache?: boolean;
 }
 /**
  * Checks deployed contents vs latest contents,
@@ -4594,6 +4623,16 @@ export interface ListServers {
     /** Reverse the sort direction. */
     sort_desc?: boolean;
 }
+/**
+ * List the images the stack's deployed `.build` units make, with when
+ * the Server built each. Response: [ListStackBuildImagesResponse].
+ *
+ * Note. This call asks the Server directly.
+ */
+export interface ListStackBuildImages {
+    /** Id or name */
+    stack: string;
+}
 /** Lists a specific stacks services (the containers). Response: [ListStackServicesResponse]. */
 export interface ListStackServices {
     /** Id or name */
@@ -5749,6 +5788,9 @@ export type ReadRequest = {
 } | {
     type: "GetStackLog";
     params: GetStackLog;
+} | {
+    type: "ListStackBuildImages";
+    params: ListStackBuildImages;
 } | {
     type: "SearchStackLog";
     params: SearchStackLog;

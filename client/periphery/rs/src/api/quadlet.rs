@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use komodo_client::entities::{
   FileContents, SearchCombinator,
   repo::Repo,
-  stack::{QuadletUnit, Stack},
+  stack::{QuadletUnit, Stack, StackBuildImage},
   update::Log,
 };
 use mogh_resolver::Resolve;
@@ -42,6 +42,10 @@ pub struct DeployStack {
   /// Empty means every changed unit.
   #[serde(default)]
   pub services: Vec<String>,
+  /// Rebuild every `.build` in scope without the layer cache: all of the
+  /// stack's with `services` empty, else the ones the named units use.
+  #[serde(default)]
+  pub no_cache: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -118,6 +122,16 @@ pub struct StackUnits {
 pub struct DestroyStack {
   /// The stack name
   pub stack: String,
+}
+
+//
+
+/// Fill in each image's ID and created time, where the host has it.
+#[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
+#[response(Vec<StackBuildImage>)]
+#[error(anyhow::Error)]
+pub struct InspectBuildImages {
+  pub images: Vec<StackBuildImage>,
 }
 
 //

@@ -78,6 +78,7 @@ pub async fn deploy_from_cache(
               let req = ExecuteRequest::DeployStack(DeployStack {
                 stack: name.to_string(),
                 services: Vec::new(),
+                no_cache: false,
               });
 
               let update = init_execution_update(&req, user).await?;

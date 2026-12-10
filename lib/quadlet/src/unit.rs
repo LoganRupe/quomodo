@@ -235,6 +235,7 @@ pub fn parse_unit(path: &str, contents: &str) -> Option<ParsedUnit> {
   let mut mounts = Vec::new();
   let mut build = None;
   let mut image = String::new();
+  let mut tags = Vec::new();
   let mut pod = None;
 
   let name = match kind {
@@ -274,8 +275,13 @@ pub fn parse_unit(path: &str, contents: &str) -> Option<ParsedUnit> {
       let inputs = build_inputs(contents, unit_dir);
       mounts.extend(inputs.mounts());
       build = Some(inputs);
-      get_value(contents, section, "ImageTag")
+      tags = get_values(contents, section, "ImageTag")
+        .into_iter()
         .map(str::to_string)
+        .collect();
+      tags
+        .first()
+        .cloned()
         .unwrap_or_else(|| format!("localhost/{stem}"))
     }
     QuadletKind::Kube => stem.to_string(),
@@ -329,6 +335,7 @@ pub fn parse_unit(path: &str, contents: &str) -> Option<ParsedUnit> {
       image,
       pod,
       runs_and_exits: oneshot && !remain_after_exit,
+      tags,
     },
     deps,
     secrets,
@@ -444,13 +451,21 @@ fn build_making<'a>(
   }
   let image = normalize_image(image);
   units.iter().map(|u| &u.unit).find(|u| {
-    u.kind == QuadletKind::Build && normalize_image(&u.name) == image
+    u.kind == QuadletKind::Build
+      && build_tags(u).any(|tag| normalize_image(tag) == image)
   })
+}
+
+/// Every image tag a `.build` unit makes: each `ImageTag=`, or its `name`
+/// when there is none.
+pub fn build_tags(unit: &QuadletUnit) -> impl Iterator<Item = &str> {
+  let name = unit.tags.is_empty().then_some(unit.name.as_str());
+  unit.tags.iter().map(String::as_str).chain(name)
 }
 
 /// An image reference as podman stores a local build: a name with no
 /// registry gets `localhost/`, and no tag or digest means `:latest`.
-fn normalize_image(image: &str) -> String {
+pub fn normalize_image(image: &str) -> String {
   let image = image.trim();
   let (first, _) = image.split_once('/').unwrap_or(("", image));
   let has_registry = first == "localhost"

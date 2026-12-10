@@ -1510,6 +1510,11 @@
             "type": "string"
           },
           "default": []
+        },
+        "no_cache": {
+          "description": "Rebuild every `.build` in scope without podman's layer cache, so\nsteps like `apk upgrade` run again. Containers using a rebuilt image\nrestart only if the image changed.",
+          "type": "boolean",
+          "default": false
         }
       },
       "required": [
@@ -1531,6 +1536,11 @@
             "type": "string"
           },
           "default": []
+        },
+        "no_cache": {
+          "description": "Rebuild every `.build` in scope without podman's layer cache, so\nsteps like `apk upgrade` run again. Containers using a rebuilt image\nrestart only if the image changed.",
+          "type": "boolean",
+          "default": false
         }
       },
       "required": [

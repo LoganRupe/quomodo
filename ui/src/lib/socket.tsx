@@ -219,6 +219,7 @@ function onUpdate(
         ["GetHistoricalStackStats"],
         ["GetStackLog", { stack: update.target.id }],
         ["SearchStackLog", { stack: update.target.id }],
+        ["ListStackBuildImages", { stack: update.target.id }],
         ["GetStack"],
         ["ListStackServices"],
         ["GetResourceMatchingContainer"],

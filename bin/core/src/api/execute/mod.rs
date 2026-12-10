@@ -319,11 +319,12 @@ async fn task(
 
 trait BatchExecute {
   type Resource: KomodoResource;
-  fn single_request(name: String) -> ExecuteRequest;
+  fn single_request(&self, name: String) -> ExecuteRequest;
 }
 
-#[instrument("BatchExecute", skip(user))]
+#[instrument("BatchExecute", skip(batch, user))]
 async fn batch_execute<E: BatchExecute>(
+  batch: &E,
   pattern: &str,
   tags: Vec<String>,
   user: &User,
@@ -351,7 +352,7 @@ async fn batch_execute<E: BatchExecute>(
   let futures = resources.into_iter().map(|resource| {
     let user = user.clone();
     async move {
-      inner_handler(E::single_request(resource.name.clone()), user)
+      inner_handler(batch.single_request(resource.name.clone()), user)
         .await
         .map(|r| {
           let ExecutionResult::Single(update) = r else {

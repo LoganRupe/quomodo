@@ -296,6 +296,89 @@ pub async fn pull(image: &str) -> Log {
   .await
 }
 
+/// The ID of the local image `image`, if there is one.
+pub async fn image_id(image: &str) -> Option<String> {
+  let output = run_standard_command(
+    &format!(
+      "podman image inspect --format {{{{.Id}}}} -- {}",
+      escape(image.into())
+    ),
+    CommandOptions::default().timeout(Duration::from_secs(30)),
+  )
+  .await;
+  let id = output.stdout.trim();
+  (output.success() && !id.is_empty()).then(|| id.to_string())
+}
+
+/// The ID of the image the container `name` runs, or None if there is no
+/// such container. An error when podman can't tell.
+pub async fn container_image_id(
+  name: &str,
+) -> anyhow::Result<Option<String>> {
+  let exists = run_standard_command(
+    &format!("podman container exists -- {}", escape(name.into())),
+    CommandOptions::default().timeout(Duration::from_secs(30)),
+  )
+  .await;
+  match exists.status.code() {
+    Some(0) => {}
+    Some(1) => return Ok(None),
+    _ => {
+      return Err(anyhow::anyhow!(
+        "podman container exists {name} failed: {}",
+        exists.stderr.trim()
+      ));
+    }
+  }
+  let output = run_standard_command(
+    &format!(
+      "podman container inspect --format {{{{.Image}}}} -- {}",
+      escape(name.into())
+    ),
+    CommandOptions::default().timeout(Duration::from_secs(30)),
+  )
+  .await;
+  let id = output.stdout.trim();
+  if !output.success() || id.is_empty() {
+    return Err(anyhow::anyhow!(
+      "podman container inspect {name} failed: {}",
+      output.stderr.trim()
+    ));
+  }
+  Ok(Some(id.to_string()))
+}
+
+/// The ID of the local image `image` and when it was created (unix ms),
+/// if there is one.
+pub async fn image_created(
+  image: &str,
+) -> Option<(String, Option<i64>)> {
+  #[derive(Deserialize)]
+  #[serde(rename_all = "PascalCase")]
+  struct Inspect {
+    id: String,
+    created: Option<String>,
+  }
+  let output = run_standard_command(
+    &format!("podman image inspect -- {}", escape(image.into())),
+    CommandOptions::default().timeout(Duration::from_secs(30)),
+  )
+  .await;
+  if !output.success() {
+    return None;
+  }
+  let inspect = serde_json::from_str::<Vec<Inspect>>(&output.stdout)
+    .ok()?
+    .into_iter()
+    .next()?;
+  let created = inspect.created.and_then(|c| {
+    chrono::DateTime::parse_from_rfc3339(&c)
+      .ok()
+      .map(|dt| dt.timestamp_millis())
+  });
+  Some((inspect.id, created))
+}
+
 // =========
 //  SECRETS
 // =========

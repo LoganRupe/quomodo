@@ -39,6 +39,7 @@ use crate::api::read;
     read::list_stack_services,
     read::list_all_stack_services,
     read::get_stack_log,
+    read::list_stack_build_images,
     read::search_stack_log,
     read::get_historical_stack_stats,
     // deployment
