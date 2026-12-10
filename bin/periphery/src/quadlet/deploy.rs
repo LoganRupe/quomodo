@@ -799,9 +799,12 @@ async fn run_without_cache(
       ));
     }
     out.push(format!("{}: {command}", rebuild.file));
+    // Quadlet gives the containers using the image `Requires=` on the
+    // build, which would carry this restart over to them whether the image
+    // changed or not. They restart after, and only if it did.
     let log = systemd::systemctl(
       "Rebuild Image",
-      "restart",
+      "restart --job-mode=ignore-dependencies",
       std::slice::from_ref(&rebuild.service),
       timeout,
     )
