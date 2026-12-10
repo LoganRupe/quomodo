@@ -33,6 +33,10 @@
 #      restarts its container, and nothing else
 #   8. a changed binary file in the build context does the same
 #   9. a changed file the build's .containerignore excludes does not rebuild
+#  9c. DeployStack with no_cache rebuilds the .build through a drop-in it
+#      removes after, shows a Rebuild Images stage with the old and new
+#      image IDs, and restarts the container once; a reproducible build
+#      named by its container keeps the same image and the container
 #  9a. a container whose Image= is a .build's tag instead of the .build file
 #      deploys with auto pull on: the tag is not pulled and the deploy warns
 #      to use Image=<name>.build
@@ -56,9 +60,36 @@
 # Usage: scripts/e2e.sh              (from the repo root; needs docker, cargo, python3, openssl)
 #        KEEP=1 scripts/e2e.sh       (leave everything running for a look)
 #        SKIP_BUILD=1 scripts/e2e.sh (use the binaries already in target/release)
+#        scripts/e2e.sh down         (remove what a KEEP=1 run left)
+# On macOS it runs itself in a Linux container (scripts/e2e/runner.Dockerfile)
+# on the docker VM's host network, building into a docker volume. KEEP=1
+# leaves that container running too, with Core inside it.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+RUNNER=quomodo-e2e-runner
+
+if [ "$(uname -s)" = Darwin ]; then
+  docker rm -f "$RUNNER" >/dev/null 2>&1 || true
+  if [ "${1:-}" = down ]; then
+    docker rm -f quomodo-e2e-host quomodo-e2e-db >/dev/null 2>&1 || true
+    exit 0
+  fi
+  docker build -q -t "$RUNNER" -f "$ROOT/scripts/e2e/runner.Dockerfile" "$ROOT/scripts/e2e" >/dev/null
+  docker run -d --name "$RUNNER" --network host \
+    -v /var/run/docker.sock:/var/run/docker.sock -v "$ROOT:$ROOT" \
+    -v quomodo-e2e-target:/target -v quomodo-e2e-cargo:/usr/local/cargo/registry \
+    -e CARGO_TARGET_DIR=/target -e KEEP="${KEEP:-0}" -e SKIP_BUILD="${SKIP_BUILD:-0}" \
+    -w "$ROOT" "$RUNNER" \
+    bash -c 'scripts/e2e.sh; rc=$?; echo "e2e exit $rc"; [ "$KEEP" = 1 ] && [ $rc = 0 ] && exec sleep infinity; exit $rc' >/dev/null
+  # Follow the run; with KEEP=1 the runner stays up after it.
+  docker logs -f "$RUNNER" 2>&1 & LOGS=$!
+  until docker logs "$RUNNER" 2>&1 | grep -q '^e2e exit ' || [ "$(docker inspect -f '{{.State.Running}}' "$RUNNER" 2>/dev/null)" != true ]; do sleep 5; done
+  kill "$LOGS" 2>/dev/null || true
+  rc=$(docker logs "$RUNNER" 2>&1 | sed -n 's/^e2e exit //p' | tail -1)
+  [ "${KEEP:-0}" = 1 ] || docker rm -f "$RUNNER" >/dev/null 2>&1 || true
+  exit "${rc:-1}"
+fi
 WORK=${WORK:-/tmp/quomodo-e2e}
 BRIDGE_IP=${BRIDGE_IP:-$(docker network inspect bridge -f '{{(index .IPAM.Config 0).Gateway}}')}
 CORE_PORT=${CORE_PORT:-9131}
@@ -84,6 +115,7 @@ cleanup() {
   if [ "${KEEP:-0}" = "1" ]; then echo "KEEP=1: leaving $HOST_NAME, $DB_NAME, core (pid $(cat "$WORK/core.pid" 2>/dev/null || echo ?)) running"; return; fi
   teardown
 }
+if [ "${1:-}" = down ]; then teardown; exit 0; fi
 trap cleanup EXIT
 
 # Always start clean, even after a KEEP=1 run.
@@ -94,8 +126,8 @@ if [ "${SKIP_BUILD:-0}" != "1" ]; then
   log "build"
   (cd "$ROOT" && cargo build --release -p komodo_core -p komodo_periphery -q)
 fi
-AGENT_BIN="$ROOT/target/release/quomodo-agent"
-CORE_BIN="$ROOT/target/release/quomodo"
+AGENT_BIN="${CARGO_TARGET_DIR:-$ROOT/target}/release/quomodo-agent"
+CORE_BIN="${CARGO_TARGET_DIR:-$ROOT/target}/release/quomodo"
 
 log "database (FerretDB, sqlite)"
 docker run -d --name "$DB_NAME" -p "127.0.0.1:$DB_PORT:27017" -e FERRETDB_HANDLER=sqlite ghcr.io/ferretdb/ferretdb:1 >/dev/null
@@ -333,6 +365,17 @@ elif cmd == "deploy-stage":
         for l in u["logs"]:
             if not l["success"]: print("--", l["stage"], "\n", l["stdout"][-1500:], "\n", l["stderr"][-1500:])
         raise SystemExit("DeployStack failed")
+elif cmd == "no-cache":
+    # DeployStack with no_cache, restricted to the services named after the
+    # command; prints its stages, then the Rebuild Images text.
+    u = execute("DeployStack", {"stack": STACK, "services": sys.argv[2:], "no_cache": True})
+    print(json.dumps({"success": u["success"], "stages": [(l["stage"], l["success"]) for l in u["logs"]]}))
+    for l in u["logs"]:
+        if l["stage"] == "Rebuild Images": print(l["stdout"])
+    if not u["success"]:
+        for l in u["logs"]:
+            if not l["success"]: print("--", l["stage"], "\n", l["stdout"][-1500:], "\n", l["stderr"][-1500:])
+        raise SystemExit("DeployStack no_cache failed")
 elif cmd == "busy-skip":
     # DeployStackIfChanged on a stack that is mid deploy reports it skipped
     # instead of queueing a second DeployStack.
@@ -652,6 +695,70 @@ $API DeployStackIfChanged
 [ "$(hexec podman inspect -f '{{.Id}}' e2e-app)" = "$APP_ID_BEFORE" ] || fail "app was rebuilt for an ignored file"
 hexec podman exec e2e-app test ! -e /app/README.md || fail "README.md is in the image despite .containerignore"
 echo "app untouched"
+
+log "9c. no_cache rebuilds a .build from scratch and restarts its container only if the image changed"
+# A step that differs every build, so a rebuild without cache makes a new image.
+sed -i.bak 's|^COPY . /app$|COPY . /app\nRUN date +%s%N > /built-at|' "$WORK/git/work/$STACK/app/Containerfile" && rm "$WORK/git/work/$STACK/app/Containerfile.bak"
+grep -q '^RUN date' "$WORK/git/work/$STACK/app/Containerfile" || fail "could not add the RUN step"
+publish "v8 built-at"
+$API DeployStackIfChanged
+BUILT_AT=$(hexec podman exec e2e-app cat /built-at)
+IMG_BEFORE=$(hexec podman image inspect -f '{{.Id}}' localhost/e2e-app | sed 's/^sha256://')
+APP_ID_BEFORE=$(hexec podman inspect -f '{{.Id}}' e2e-app)
+WEB_ID_BEFORE=$(hexec podman inspect -f '{{.Id}}' e2e-web)
+SINCE=$(hexec date +%s)
+sleep 1
+NC_OUT=$($API no-cache) || { echo "$NC_OUT" | tail -30; fail "DeployStack no_cache failed"; }
+echo "$NC_OUT"
+echo "$NC_OUT" | head -1 | grep -q '"Rebuild Images", true\], \["Restart Units", true' || fail "no Rebuild Images stage before Restart Units"
+echo "$NC_OUT" | grep -q '^app.build: .*podman.* build .*--no-cache' || fail "the build command does not show --no-cache"
+echo "$NC_OUT" | grep -q "^localhost/e2e-app: ${IMG_BEFORE:0:12} -> " || fail "Rebuild Images does not show the old image ID"
+echo "$NC_OUT" | grep -q '^image changed, restarting app.service$' || fail "app was not restarted for a changed image"
+IMG_AFTER=$(hexec podman image inspect -f '{{.Id}}' localhost/e2e-app | sed 's/^sha256://')
+[ "$IMG_AFTER" != "$IMG_BEFORE" ] || fail "the image ID did not change"
+echo "$NC_OUT" | grep -q "${IMG_AFTER:0:12}" || fail "Rebuild Images does not show the new image ID"
+[ "$(hexec podman exec e2e-app cat /built-at)" != "$BUILT_AT" ] || fail "the RUN step came from the cache"
+[ "$(hexec podman inspect -f '{{.Id}}' e2e-app)" != "$APP_ID_BEFORE" ] || fail "app was not recreated"
+STARTS=$(hexec journalctl -u app.service --since "@$SINCE" --no-pager -o cat | grep -c '^Started app.service' || true)
+[ "$STARTS" = 1 ] || fail "app.service started $STARTS times, expected once"
+[ "$(hexec podman inspect -f '{{.Id}}' e2e-web)" = "$WEB_ID_BEFORE" ] || fail "web was recreated by a rebuild of app"
+[ -z "$(hexec find /etc/containers/systemd -name '*.d' -o -name 'quomodo-no-cache.conf')" ] || fail "a no-cache drop-in was left behind"
+hexec systemctl cat app-build.service | grep -q -- '--no-cache' && fail "app-build.service still builds without cache"
+$API DeployStackIfChanged | grep -q '"noop": true' || fail "a no_cache deploy left Core and the agent disagreeing"
+echo "rebuilt from scratch: ${IMG_BEFORE:0:12} -> ${IMG_AFTER:0:12}, app restarted once, drop-in gone"
+
+# A reproducible build (fixed timestamps, nothing time-dependent) makes the
+# same image without cache, so its container keeps running. Named by its
+# container, as the UI's service Deploy does.
+SAME="env E2E_STACK=e2e-same E2E_RUN_DIR=same $API"
+mkdir -p "$WORK/git/work/same/ctx"
+echo fixed > "$WORK/git/work/same/ctx/fixed.txt"
+printf 'FROM docker.io/library/alpine:3.20\nCOPY fixed.txt /fixed.txt\nCMD ["sleep", "infinity"]\n' > "$WORK/git/work/same/ctx/Containerfile"
+cat > "$WORK/git/work/same/same.build" <<UNIT
+[Build]
+ImageTag=localhost/e2e-same
+SetWorkingDirectory=ctx
+File=ctx/Containerfile
+PodmanArgs=--timestamp=0
+UNIT
+cat > "$WORK/git/work/same/same.container" <<UNIT
+[Container]
+Image=same.build
+ContainerName=e2e-same
+UNIT
+publish "same"
+$SAME create-stack >/dev/null
+$SAME DeployStack >/dev/null
+SAME_ID=$(hexec podman inspect -f '{{.Id}}' e2e-same)
+SAME_IMG=$(hexec podman image inspect -f '{{.Id}}' localhost/e2e-same | sed 's/^sha256://')
+SAME_OUT=$($SAME no-cache same.container) || { echo "$SAME_OUT" | tail -30; fail "DeployStack no_cache of same.container failed"; }
+echo "$SAME_OUT"
+echo "$SAME_OUT" | grep -q "^image unchanged (${SAME_IMG:0:12}), same.service not restarted$" || fail "a reproducible rebuild did not report the image unchanged"
+[ "$(hexec podman image inspect -f '{{.Id}}' localhost/e2e-same | sed 's/^sha256://')" = "$SAME_IMG" ] || fail "the reproducible build made a new image"
+[ "$(hexec podman inspect -f '{{.Id}}' e2e-same)" = "$SAME_ID" ] || fail "same was restarted for an unchanged image"
+[ -z "$(hexec find /etc/containers/systemd -name '*.d' -o -name 'quomodo-no-cache.conf')" ] || fail "a no-cache drop-in was left behind"
+$SAME DestroyStack >/dev/null
+echo "unchanged image, container kept"
 
 log "9a. a container naming a .build's tag is not pulled, and the deploy warns"
 # Image= the tag instead of Image=tagref.build: quadlet won't build it first,
