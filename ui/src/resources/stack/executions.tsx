@@ -1,10 +1,14 @@
 import { useExecute, useInvalidate, useRead } from "@/lib/hooks";
 import { Types } from "komodo_client";
-import { useStack } from ".";
+import { useFullStack, useStack } from ".";
 import { ConfirmButton } from "mogh_ui";
 import { ICONS } from "@/lib/icons";
 import ConfirmModalWithDisable from "@/components/confirm-modal-with-disable";
 import { EXECUTION_ACTION_STATE_REQUERY_MS } from "@/lib/utils";
+import { ActionIcon, Checkbox, Group, Menu } from "@mantine/core";
+import { ChevronDown } from "lucide-react";
+import { useState } from "react";
+import { buildFileName, buildsInScope } from "./builds";
 
 const useInvalidateActionState = () => {
   const invalidate = useInvalidate();
@@ -40,6 +44,10 @@ export const DeployStack = ({
     (service
       ? services?.find((s) => s.service === service)?.container?.state
       : undefined) ?? Types.ContainerStateStatusEnum.Empty;
+  const builds = buildsInScope(useFullStack(id)?.info, service);
+  const noConfirm = useRead("GetCoreInfo", {}).data?.disable_confirm_dialog;
+  // Unticked on every open: a slow rebuild is never the default.
+  const [noCache, setNoCache] = useState(false);
 
   if (!stack || state === Types.StackState.Unknown) {
     return null;
@@ -56,13 +64,65 @@ export const DeployStack = ({
           Types.StackState.Unhealthy,
         ].includes(state));
 
+  const run = (no_cache: boolean) =>
+    deploy({ stack: id, services: service ? [service] : [], no_cache });
+  const buildNames = builds.map(buildFileName);
+
+  if (deployed && noConfirm && builds.length) {
+    // No dialog to hold the checkbox: the rebuild is a menu choice.
+    return (
+      <Group gap={0} wrap="nowrap">
+        <ConfirmButton
+          icon={<ICONS.Deploy size="1rem" />}
+          onClick={() => run(false)}
+          disabled={isPending}
+          loading={isPending || deploying}
+          style={{ borderTopRightRadius: 0, borderBottomRightRadius: 0 }}
+        >
+          Deploy
+        </ConfirmButton>
+        <Menu position="bottom-end">
+          <Menu.Target>
+            <ActionIcon
+              size={36}
+              disabled={isPending || deploying}
+              aria-label="Deploy options"
+              style={{ borderTopLeftRadius: 0, borderBottomLeftRadius: 0 }}
+            >
+              <ChevronDown size="1rem" />
+            </ActionIcon>
+          </Menu.Target>
+          <Menu.Dropdown>
+            <Menu.Item onClick={() => run(false)}>Deploy</Menu.Item>
+            <Menu.Item onClick={() => run(true)}>
+              Deploy and rebuild images
+            </Menu.Item>
+          </Menu.Dropdown>
+        </Menu>
+      </Group>
+    );
+  }
+
   if (deployed) {
     return (
       <ConfirmModalWithDisable
         confirmText={`${stack?.name}${service ? ` - ${service}` : ""}`}
         icon={<ICONS.Deploy size="1rem" />}
-        onConfirm={() =>
-          deploy({ stack: id, services: service ? [service] : [] })
+        onConfirm={() => run(noCache)}
+        onExitTransitionEnd={() => setNoCache(false)}
+        additional={
+          builds.length ? (
+            <Checkbox
+              checked={noCache}
+              onChange={(e) => setNoCache(e.currentTarget.checked)}
+              label={
+                service
+                  ? `Rebuild ${buildNames.join(", ")} without cache`
+                  : "Rebuild images without cache"
+              }
+              description={`Runs ${buildNames.join(", ")} from scratch, so steps like apk upgrade run again. Slower than a normal deploy. Containers restart only if the image changed.`}
+            />
+          ) : undefined
         }
         disabled={isPending}
         loading={isPending || deploying}

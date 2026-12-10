@@ -14,6 +14,7 @@ import {
   StackFileStatusBadge,
   stackFileDiffs,
 } from "@/components/stack-file-diffs";
+import { StackBuildImages } from "./build-images";
 
 type StackInfoView = "Changes" | "Files" | "Deployed";
 
@@ -79,6 +80,8 @@ export default function StackInfo({
         )
       }
     >
+      <StackBuildImages id={id} />
+
       {/* Errors */}
       {latestErrors &&
         latestErrors.length > 0 &&

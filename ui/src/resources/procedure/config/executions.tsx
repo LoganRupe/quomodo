@@ -155,6 +155,11 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
             searchable
             clearable
           />
+          <NoCacheSwitch
+            value={params.no_cache}
+            onChange={(no_cache) => setParams({ ...params, no_cache })}
+            disabled={disabled}
+          />
         </Group>
       );
     },
@@ -182,6 +187,11 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
           onChange={(tags) => setParams({ ...params, tags })}
           disabled={disabled}
           useName
+        />
+        <NoCacheSwitch
+          value={params.no_cache}
+          onChange={(no_cache) => setParams({ ...params, no_cache })}
+          disabled={disabled}
         />
       </Group>
     ),
@@ -623,3 +633,23 @@ export const PROCEDURE_EXECUTIONS: ProcedureExecutions = {
     },
   },
 };
+
+/** `no_cache` on DeployStack / BatchDeployStack. */
+function NoCacheSwitch({
+  value,
+  onChange,
+  disabled,
+}: {
+  value: boolean | undefined;
+  onChange: (value: boolean) => void;
+  disabled: boolean;
+}) {
+  return (
+    <Switch
+      label="Rebuild images without cache"
+      checked={!!value}
+      onChange={(e) => onChange(e.currentTarget.checked)}
+      disabled={disabled}
+    />
+  );
+}
