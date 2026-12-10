@@ -106,13 +106,24 @@ layer cache, so a step like `RUN apk update && apk upgrade` doesn't fetch
 anything new. Pass `no_cache = true` to `DeployStack` (in the UI, tick
 "Rebuild images without cache" in the Deploy dialog) to rebuild every
 `.build` in scope from scratch: all of the stack's, or with `services`,
-the `.build` each named unit's `Image=` points at. The agent adds a
-`PodmanArgs=--no-cache` drop-in next to the unit for the length of the
-build (quadlet reads `.build` drop-ins from podman 4.8), then removes it.
-The Update's Rebuild Images stage shows the build command and the image ID
-before and after. A container using the image restarts only if the ID
-changed. A rebuild with no time-dependent step can still produce a new ID,
-for example when a package mirror changed, so expect a restart then.
+the `.build` each named unit's `Image=` points at. For the length of the
+build the agent adds a `PodmanArgs=--no-cache` drop-in,
+`<name>.build.d/quomodo-no-cache.conf` at the top of its quadlet directory
+(`/etc/containers/systemd`, or `~/.config/containers/systemd` for a
+rootless agent), outside any build context, then removes it. The drop-in
+also sets `RemainAfterExit=yes`, so the build's service stays active after
+the rebuild and restarting a container that needs it doesn't build again.
+If a file is already at that path, the agent refuses to rebuild: an agent
+restarted mid-rebuild can leave one behind, and it has to be removed by
+hand. If a rebuild fails, the deploy fails, but its other restarts still
+run, and a `.build` whose files changed restarts with its containers as in
+a deploy without `no_cache`. The Update's Rebuild Images stage shows the build
+command and the image ID before and after. A container using the image,
+through `Image=<name>.build` or its tag, restarts only if it doesn't
+already run the rebuilt image, even when the deploy also changed the
+build's files. A rebuild with no time-dependent step can still produce a
+new ID, for example when a package mirror changed, so expect a restart
+then.
 `BatchDeployStack` takes `no_cache` too.
 
 ## One-shot containers

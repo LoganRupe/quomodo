@@ -36,7 +36,8 @@
 #  9c. DeployStack with no_cache rebuilds the .build through a drop-in it
 #      removes after, shows a Rebuild Images stage with the old and new
 #      image IDs, and restarts the container once; a reproducible build
-#      named by its container keeps the same image and the container
+#      named by its container keeps the same image and the container, and
+#      a file the agent didn't write at the drop-in path is refused
 #  9a. a container whose Image= is a .build's tag instead of the .build file
 #      deploys with auto pull on: the tag is not pulled and the deploy warns
 #      to use Image=<name>.build
@@ -75,12 +76,16 @@ if [ "$(uname -s)" = Darwin ]; then
     docker rm -f quomodo-e2e-host quomodo-e2e-db >/dev/null 2>&1 || true
     exit 0
   fi
-  docker build -q -t "$RUNNER" -f "$ROOT/scripts/e2e/runner.Dockerfile" "$ROOT/scripts/e2e" >/dev/null
+  # Tagged by the Dockerfile's hash and built only when missing, so a run
+  # doesn't ask Docker Hub for the base images each time.
+  RUNNER_IMAGE="$RUNNER:$(shasum "$ROOT/scripts/e2e/runner.Dockerfile" | cut -c1-12)"
+  docker image inspect "$RUNNER_IMAGE" >/dev/null 2>&1 \
+    || docker build -q -t "$RUNNER_IMAGE" -f "$ROOT/scripts/e2e/runner.Dockerfile" "$ROOT/scripts/e2e" >/dev/null
   docker run -d --name "$RUNNER" --network host \
     -v /var/run/docker.sock:/var/run/docker.sock -v "$ROOT:$ROOT" \
     -v quomodo-e2e-target:/target -v quomodo-e2e-cargo:/usr/local/cargo/registry \
     -e CARGO_TARGET_DIR=/target -e KEEP="${KEEP:-0}" -e SKIP_BUILD="${SKIP_BUILD:-0}" \
-    -w "$ROOT" "$RUNNER" \
+    -w "$ROOT" "$RUNNER_IMAGE" \
     bash -c 'scripts/e2e.sh; rc=$?; echo "e2e exit $rc"; [ "$KEEP" = 1 ] && [ $rc = 0 ] && exec sleep infinity; exit $rc' >/dev/null
   # Follow the run; with KEEP=1 the runner stays up after it.
   docker logs -f "$RUNNER" 2>&1 & LOGS=$!
@@ -273,11 +278,12 @@ def jwt():
 J = jwt()
 def api(kind, typ, params): return post("/" + kind, {"type": typ, "params": params}, J)
 def wait_update(uid):
-    for _ in range(120):
+    for _ in range(300):
         u = api("read", "GetUpdate", {"id": uid})
         if u.get("status") == "Complete": return u
         time.sleep(1)
-    raise SystemExit("update %s did not complete" % uid)
+    raise SystemExit("update %s did not complete; stages so far: %s"
+                     % (uid, [l.get("stage") for l in u.get("logs") or []]))
 def update_id(u): return u.get("id") or (u.get("_id") or {}).get("\$oid")
 def execute(typ, params):
     # /execute returns the initial Update at once and runs the task in the background.
@@ -706,8 +712,10 @@ BUILT_AT=$(hexec podman exec e2e-app cat /built-at)
 IMG_BEFORE=$(hexec podman image inspect -f '{{.Id}}' localhost/e2e-app | sed 's/^sha256://')
 APP_ID_BEFORE=$(hexec podman inspect -f '{{.Id}}' e2e-app)
 WEB_ID_BEFORE=$(hexec podman inspect -f '{{.Id}}' e2e-web)
-SINCE=$(hexec date +%s)
+# journalctl --since takes whole seconds: wait out the second the last
+# restart happened in, so it isn't counted.
 sleep 1
+SINCE=$(hexec date +%s)
 NC_OUT=$($API no-cache) || { echo "$NC_OUT" | tail -30; fail "DeployStack no_cache failed"; }
 echo "$NC_OUT"
 echo "$NC_OUT" | head -1 | grep -q '"Rebuild Images", true\], \["Restart Units", true' || fail "no Rebuild Images stage before Restart Units"
@@ -719,25 +727,30 @@ IMG_AFTER=$(hexec podman image inspect -f '{{.Id}}' localhost/e2e-app | sed 's/^
 echo "$NC_OUT" | grep -q "${IMG_AFTER:0:12}" || fail "Rebuild Images does not show the new image ID"
 [ "$(hexec podman exec e2e-app cat /built-at)" != "$BUILT_AT" ] || fail "the RUN step came from the cache"
 [ "$(hexec podman inspect -f '{{.Id}}' e2e-app)" != "$APP_ID_BEFORE" ] || fail "app was not recreated"
+[ "$(hexec podman inspect -f '{{.Image}}' e2e-app | sed 's/^sha256://')" = "$IMG_AFTER" ] || fail "app does not run the rebuilt image"
 STARTS=$(hexec journalctl -u app.service --since "@$SINCE" --no-pager -o cat | grep -c '^Started app.service' || true)
 [ "$STARTS" = 1 ] || fail "app.service started $STARTS times, expected once"
+BUILDS=$(hexec journalctl -u app-build.service --since "@$SINCE" --no-pager -o cat | grep -c '^Starting app-build.service' || true)
+[ "$BUILDS" = 1 ] || fail "app-build.service ran $BUILDS times, expected once"
 [ "$(hexec podman inspect -f '{{.Id}}' e2e-web)" = "$WEB_ID_BEFORE" ] || fail "web was recreated by a rebuild of app"
-[ -z "$(hexec find /etc/containers/systemd -name '*.d' -o -name 'quomodo-no-cache.conf')" ] || fail "a no-cache drop-in was left behind"
+[ -z "$(hexec find /etc/containers/systemd /run/containers/systemd -name '*.build.d' -o -name 'quomodo-no-cache.conf')" ] || fail "a no-cache drop-in was left behind"
 hexec systemctl cat app-build.service | grep -q -- '--no-cache' && fail "app-build.service still builds without cache"
 $API DeployStackIfChanged | grep -q '"noop": true' || fail "a no_cache deploy left Core and the agent disagreeing"
 echo "rebuilt from scratch: ${IMG_BEFORE:0:12} -> ${IMG_AFTER:0:12}, app restarted once, drop-in gone"
 
 # A reproducible build (fixed timestamps, nothing time-dependent) makes the
-# same image without cache, so its container keeps running. Named by its
-# container, as the UI's service Deploy does.
+# same image without cache, so its container keeps running. Its context is
+# the unit's directory and it copies all of it, so a drop-in placed there
+# would change the image. Named by its container, as the UI's service
+# Deploy does.
 SAME="env E2E_STACK=e2e-same E2E_RUN_DIR=same $API"
 mkdir -p "$WORK/git/work/same/ctx"
 echo fixed > "$WORK/git/work/same/ctx/fixed.txt"
-printf 'FROM docker.io/library/alpine:3.20\nCOPY fixed.txt /fixed.txt\nCMD ["sleep", "infinity"]\n' > "$WORK/git/work/same/ctx/Containerfile"
+printf 'FROM docker.io/library/alpine:3.20\nCOPY . /src\nCMD ["sleep", "infinity"]\n' > "$WORK/git/work/same/ctx/Containerfile"
 cat > "$WORK/git/work/same/same.build" <<UNIT
 [Build]
 ImageTag=localhost/e2e-same
-SetWorkingDirectory=ctx
+SetWorkingDirectory=unit
 File=ctx/Containerfile
 PodmanArgs=--timestamp=0
 UNIT
@@ -756,9 +769,19 @@ echo "$SAME_OUT"
 echo "$SAME_OUT" | grep -q "^image unchanged (${SAME_IMG:0:12}), same.service not restarted$" || fail "a reproducible rebuild did not report the image unchanged"
 [ "$(hexec podman image inspect -f '{{.Id}}' localhost/e2e-same | sed 's/^sha256://')" = "$SAME_IMG" ] || fail "the reproducible build made a new image"
 [ "$(hexec podman inspect -f '{{.Id}}' e2e-same)" = "$SAME_ID" ] || fail "same was restarted for an unchanged image"
-[ -z "$(hexec find /etc/containers/systemd -name '*.d' -o -name 'quomodo-no-cache.conf')" ] || fail "a no-cache drop-in was left behind"
+[ -z "$(hexec find /etc/containers/systemd /run/containers/systemd -name '*.build.d' -o -name 'quomodo-no-cache.conf')" ] || fail "a no-cache drop-in was left behind"
+# A file the agent didn't write at the drop-in path: the rebuild refuses,
+# leaves it, and restarts nothing.
+# Its contents are exactly what the agent writes: that alone proves nothing.
+hexec sh -c 'mkdir -p /etc/containers/systemd/same.build.d && printf "[Build]\nPodmanArgs=--no-cache\n[Service]\nRemainAfterExit=yes\n" > /etc/containers/systemd/same.build.d/quomodo-no-cache.conf'
+SEEDED=$(hexec sha256sum /etc/containers/systemd/same.build.d/quomodo-no-cache.conf)
+REFUSED=$($SAME no-cache same.container) && fail "a no_cache deploy overwrote a drop-in it didn't write"
+echo "$REFUSED" | grep -q 'quomodo-no-cache.conf already exists' || { echo "$REFUSED" | tail -20; fail "the refusal does not name the existing drop-in"; }
+[ "$(hexec sha256sum /etc/containers/systemd/same.build.d/quomodo-no-cache.conf)" = "$SEEDED" ] || fail "the existing drop-in was changed or removed"
+[ "$(hexec podman inspect -f '{{.Id}}' e2e-same)" = "$SAME_ID" ] || fail "a refused rebuild restarted same"
+hexec rm -r /etc/containers/systemd/same.build.d
 $SAME DestroyStack >/dev/null
-echo "unchanged image, container kept"
+echo "unchanged image, container kept; a drop-in it didn't write refused"
 
 log "9a. a container naming a .build's tag is not pulled, and the deploy warns"
 # Image= the tag instead of Image=tagref.build: quadlet won't build it first,

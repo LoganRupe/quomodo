@@ -3,6 +3,10 @@
 FROM registry.fedoraproject.org/fedora:41
 RUN dnf -y install systemd podman fuse-overlayfs git iproute procps-ng && dnf clean all
 RUN mkdir -p /etc/containers && printf '[storage]\ndriver = "overlay"\n[storage.options.overlay]\nmount_program = "/usr/bin/fuse-overlayfs"\n' > /etc/containers/storage.conf
+# Pull docker.io images through Google's mirror first: Docker Hub's anonymous
+# pull limit is low, and a few runs from one address reach it. Podman falls
+# back to docker.io when the mirror fails.
+RUN mkdir -p /etc/containers/registries.conf.d && printf '[[registry]]\nlocation = "docker.io"\n[[registry.mirror]]\nlocation = "mirror.gcr.io"\n' > /etc/containers/registries.conf.d/50-e2e-mirror.conf
 # The agent maps each unit onto a fixed slice of this range, owned by the `containers` user.
 RUN echo 'containers:2147483647:2147483648' | tee -a /etc/subuid /etc/subgid >/dev/null
 # A rootless user for the rootless agent; its default range plus a 64-slice one added after it.
