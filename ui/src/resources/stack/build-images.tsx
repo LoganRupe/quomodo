@@ -1,6 +1,6 @@
 import { useRead } from "@/lib/hooks";
 import { Badge, Stack, Table, Text } from "@mantine/core";
-import { stackBuilds } from "./builds";
+import { Types } from "komodo_client";
 import { useFullStack } from ".";
 
 const UNITS: [number, string][] = [
@@ -27,7 +27,10 @@ export const timeAgo = (ms: number, now = Date.now()) => {
  * `.build`.
  */
 export function StackBuildImages({ id }: { id: string }) {
-  const hasBuild = stackBuilds(useFullStack(id)?.info).length > 0;
+  // The images on the Server are the deployed units' builds.
+  const hasBuild = !!useFullStack(id)?.info?.deployed_units?.some(
+    (u) => u.kind === Types.QuadletKind.Build,
+  );
   const images = useRead(
     "ListStackBuildImages",
     { stack: id },
@@ -53,12 +56,12 @@ export function StackBuildImages({ id }: { id: string }) {
               <Table.Td ff="monospace">{image.image}</Table.Td>
               <Table.Td
                 title={
-                  image.created
+                  image.created != null
                     ? new Date(image.created).toLocaleString()
                     : undefined
                 }
               >
-                {image.created ? timeAgo(image.created) : "-"}
+                {image.created != null ? timeAgo(image.created) : "-"}
               </Table.Td>
               <Table.Td>
                 {image.id ? (

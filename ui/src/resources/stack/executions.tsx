@@ -44,7 +44,8 @@ export const DeployStack = ({
     (service
       ? services?.find((s) => s.service === service)?.container?.state
       : undefined) ?? Types.ContainerStateStatusEnum.Empty;
-  const builds = buildsInScope(useFullStack(id)?.info, service);
+  const info = useFullStack(id)?.info;
+  const builds = buildsInScope(info, service);
   const noConfirm = useRead("GetCoreInfo", {}).data?.disable_confirm_dialog;
   // Unticked on every open: a slow rebuild is never the default.
   const [noCache, setNoCache] = useState(false);
@@ -52,17 +53,22 @@ export const DeployStack = ({
   if (!stack || state === Types.StackState.Unknown) {
     return null;
   }
+  // Deployed units count even when the stack is Down with no containers,
+  // so a build can still be rebuilt without cache.
+  const stackDeployed =
+    !!info?.deployed_units?.length ||
+    (state !== undefined &&
+      [
+        Types.StackState.Running,
+        Types.StackState.Paused,
+        Types.StackState.Stopped,
+        Types.StackState.Restarting,
+        Types.StackState.Unhealthy,
+      ].includes(state));
   const deployed =
-    state !== undefined &&
-    (service !== undefined
-      ? container_state !== Types.ContainerStateStatusEnum.Empty
-      : [
-          Types.StackState.Running,
-          Types.StackState.Paused,
-          Types.StackState.Stopped,
-          Types.StackState.Restarting,
-          Types.StackState.Unhealthy,
-        ].includes(state));
+    stackDeployed ||
+    (service !== undefined &&
+      container_state !== Types.ContainerStateStatusEnum.Empty);
 
   const run = (no_cache: boolean) =>
     deploy({ stack: id, services: service ? [service] : [], no_cache });

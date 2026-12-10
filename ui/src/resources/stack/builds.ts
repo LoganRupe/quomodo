@@ -7,8 +7,24 @@ const stackUnits = (info?: Types.StackInfo) =>
   info?.latest_units?.length ? info.latest_units : (info?.deployed_units ?? []);
 
 /** The stack's `.build` units. */
-export const stackBuilds = (info?: Types.StackInfo) =>
+const stackBuilds = (info?: Types.StackInfo) =>
   stackUnits(info).filter((u) => u.kind === Types.QuadletKind.Build);
+
+/**
+ * An image reference as podman stores a local build: `localhost/` when it
+ * names no registry, `:latest` when it has no tag or digest. Same as
+ * `normalize_image` in `lib/quadlet/src/unit.rs`.
+ */
+const normalizeImage = (image: string) => {
+  image = image.trim();
+  const slash = image.indexOf("/");
+  const first = slash === -1 ? "" : image.slice(0, slash);
+  const hasRegistry =
+    first === "localhost" || first.includes(".") || first.includes(":");
+  const name = hasRegistry ? image : `localhost/${image}`;
+  const last = name.split("/").pop() ?? "";
+  return last.includes(":") || last.includes("@") ? name : `${name}:latest`;
+};
 
 /**
  * The `.build` units a deploy with `no_cache` rebuilds: every one in the
@@ -24,9 +40,16 @@ export const buildsInScope = (
   const unit = stackUnits(info).find((u) => u.file === service);
   if (!unit) return [];
   if (unit.kind === Types.QuadletKind.Build) return [unit];
-  if (!unit.image?.endsWith(".build")) return [];
+  const image = unit.image;
+  if (!image) return [];
+  if (image.endsWith(".build")) {
+    return builds.filter(
+      (b) => b.file === image || baseName(b.file) === image,
+    );
+  }
+  // Image= naming a build's tag uses the build too.
   return builds.filter(
-    (b) => b.file === unit.image || baseName(b.file) === unit.image,
+    (b) => !!b.name && normalizeImage(b.name) === normalizeImage(image),
   );
 };
 
