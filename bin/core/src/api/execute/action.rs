@@ -54,7 +54,7 @@ use super::ExecuteArgs;
 
 impl super::BatchExecute for BatchRunAction {
   type Resource = Action;
-  fn single_request(action: String) -> ExecuteRequest {
+  fn single_request(&self, action: String) -> ExecuteRequest {
     ExecuteRequest::RunAction(RunAction {
       action,
       args: Default::default(),
@@ -79,8 +79,9 @@ impl Resolve<ExecuteArgs> for BatchRunAction {
   ) -> mogh_error::Result<BatchExecutionResponse> {
     Ok(
       super::batch_execute::<BatchRunAction>(
+        &self,
         &self.pattern,
-        self.tags,
+        self.tags.clone(),
         user,
       )
       .await?,

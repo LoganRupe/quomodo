@@ -36,10 +36,11 @@ use super::{ExecuteArgs, ExecuteRequest};
 
 impl super::BatchExecute for BatchDeployStack {
   type Resource = Stack;
-  fn single_request(stack: String) -> ExecuteRequest {
+  fn single_request(&self, stack: String) -> ExecuteRequest {
     ExecuteRequest::DeployStack(DeployStack {
       stack,
       services: Vec::new(),
+      no_cache: self.no_cache,
     })
   }
 }
@@ -61,8 +62,9 @@ impl Resolve<ExecuteArgs> for BatchDeployStack {
   ) -> mogh_error::Result<BatchExecutionResponse> {
     Ok(
       super::batch_execute::<BatchDeployStack>(
+        &self,
         &self.pattern,
-        self.tags,
+        self.tags.clone(),
         user,
       )
       .await?,
@@ -80,6 +82,7 @@ impl Resolve<ExecuteArgs> for DeployStack {
       update_id = update.id,
       stack = self.stack,
       services = format!("{:?}", self.services),
+      no_cache = self.no_cache,
     )
   )]
   async fn resolve(
@@ -124,6 +127,14 @@ impl Resolve<ExecuteArgs> for DeployStack {
         format!(
           "Execution requested for Stack unit/s {}",
           self.services.join(", ")
+        ),
+      ))
+    }
+    if self.no_cache {
+      update.logs.push(Log::simple(
+        "Rebuild Images",
+        String::from(
+          "Requested: every .build in scope rebuilds without cache",
         ),
       ))
     }
@@ -205,6 +216,7 @@ impl Resolve<ExecuteArgs> for DeployStack {
         secrets: resolved.secrets,
         replacers: replacers.into_iter().collect(),
         services: self.services,
+        no_cache: self.no_cache,
       })
       .await?;
 
@@ -293,7 +305,7 @@ impl Resolve<ExecuteArgs> for DeployStack {
 
 impl super::BatchExecute for BatchDeployStackIfChanged {
   type Resource = Stack;
-  fn single_request(stack: String) -> ExecuteRequest {
+  fn single_request(&self, stack: String) -> ExecuteRequest {
     ExecuteRequest::DeployStackIfChanged(DeployStackIfChanged {
       stack,
     })
@@ -317,8 +329,9 @@ impl Resolve<ExecuteArgs> for BatchDeployStackIfChanged {
   ) -> mogh_error::Result<BatchExecutionResponse> {
     Ok(
       super::batch_execute::<BatchDeployStackIfChanged>(
+        &self,
         &self.pattern,
-        self.tags,
+        self.tags.clone(),
         user,
       )
       .await?,
@@ -471,6 +484,7 @@ pub async fn decide_if_changed(
     DeployStack {
       stack: stack.name,
       services: Vec::new(),
+      no_cache: false,
     },
     update,
   ))
@@ -478,7 +492,7 @@ pub async fn decide_if_changed(
 
 impl super::BatchExecute for BatchPullStack {
   type Resource = Stack;
-  fn single_request(stack: String) -> ExecuteRequest {
+  fn single_request(&self, stack: String) -> ExecuteRequest {
     ExecuteRequest::PullStack(PullStack {
       stack,
       services: Vec::new(),
@@ -503,8 +517,9 @@ impl Resolve<ExecuteArgs> for BatchPullStack {
   ) -> mogh_error::Result<BatchExecutionResponse> {
     Ok(
       super::batch_execute::<BatchPullStack>(
+        &self,
         &self.pattern,
-        self.tags,
+        self.tags.clone(),
         user,
       )
       .await?,
@@ -696,7 +711,7 @@ impl Resolve<ExecuteArgs> for StopStack {
 
 impl super::BatchExecute for BatchDestroyStack {
   type Resource = Stack;
-  fn single_request(stack: String) -> ExecuteRequest {
+  fn single_request(&self, stack: String) -> ExecuteRequest {
     ExecuteRequest::DestroyStack(DestroyStack { stack })
   }
 }
@@ -718,8 +733,9 @@ impl Resolve<ExecuteArgs> for BatchDestroyStack {
   ) -> mogh_error::Result<BatchExecutionResponse> {
     Ok(
       super::batch_execute::<BatchDestroyStack>(
+        &self,
         &self.pattern,
-        self.tags,
+        self.tags.clone(),
         user,
       )
       .await?,

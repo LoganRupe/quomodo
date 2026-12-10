@@ -29,7 +29,7 @@ use super::{ExecuteArgs, ExecuteRequest};
 
 impl super::BatchExecute for BatchCloneRepo {
   type Resource = Repo;
-  fn single_request(repo: String) -> ExecuteRequest {
+  fn single_request(&self, repo: String) -> ExecuteRequest {
     ExecuteRequest::CloneRepo(CloneRepo { repo })
   }
 }
@@ -51,8 +51,9 @@ impl Resolve<ExecuteArgs> for BatchCloneRepo {
   ) -> mogh_error::Result<BatchExecutionResponse> {
     Ok(
       super::batch_execute::<BatchCloneRepo>(
+        &self,
         &self.pattern,
-        self.tags,
+        self.tags.clone(),
         user,
       )
       .await?,
@@ -168,7 +169,7 @@ impl Resolve<ExecuteArgs> for CloneRepo {
 
 impl super::BatchExecute for BatchPullRepo {
   type Resource = Repo;
-  fn single_request(repo: String) -> ExecuteRequest {
+  fn single_request(&self, repo: String) -> ExecuteRequest {
     ExecuteRequest::PullRepo(PullRepo { repo })
   }
 }
@@ -190,8 +191,9 @@ impl Resolve<ExecuteArgs> for BatchPullRepo {
   ) -> mogh_error::Result<BatchExecutionResponse> {
     Ok(
       super::batch_execute::<BatchPullRepo>(
+        &self,
         &self.pattern,
-        self.tags,
+        self.tags.clone(),
         user,
       )
       .await?,

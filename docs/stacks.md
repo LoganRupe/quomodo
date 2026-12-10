@@ -101,6 +101,20 @@ changed or not. `auto_pull = true` pulls every container image before the
 restart. `ignore_units` leaves units out of the stack's health state, for
 example an init container that exits.
 
+A `.build` only reruns when its files change, and then podman reuses its
+layer cache, so a step like `RUN apk update && apk upgrade` doesn't fetch
+anything new. Pass `no_cache = true` to `DeployStack` (in the UI, tick
+"Rebuild images without cache" in the Deploy dialog) to rebuild every
+`.build` in scope from scratch: all of the stack's, or with `services`,
+the `.build` each named unit's `Image=` points at. The agent adds a
+`PodmanArgs=--no-cache` drop-in next to the unit for the length of the
+build (quadlet reads `.build` drop-ins from podman 4.8), then removes it.
+The Update's Rebuild Images stage shows the build command and the image ID
+before and after. A container using the image restarts only if the ID
+changed. A rebuild with no time-dependent step can still produce a new ID,
+for example when a package mirror changed, so expect a restart then.
+`BatchDeployStack` takes `no_cache` too.
+
 ## One-shot containers
 
 Quadlet runs a container with `--rm`, so a container a timer starts, like

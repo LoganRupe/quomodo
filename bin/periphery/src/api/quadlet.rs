@@ -48,6 +48,7 @@ impl Resolve<crate::api::Args> for DeployStack {
       secrets,
       mut replacers,
       services,
+      no_cache,
     } = self;
 
     let mut res = DeployStackResponse::default();
@@ -268,7 +269,8 @@ impl Resolve<crate::api::Args> for DeployStack {
     // 5. Plan, secrets, files, apply.
     // Secrets go first: a failed secret leaves the quadlet directory untouched,
     // so nothing can start against a secret that does not exist.
-    let plan = deploy::plan(&prepared, previous.as_ref(), &services);
+    let plan =
+      deploy::plan(&prepared, previous.as_ref(), &services, no_cache);
     if let Err(e) = deploy::create_secrets(
       &prepared,
       previous.as_ref(),
@@ -299,7 +301,8 @@ impl Resolve<crate::api::Args> for DeployStack {
         return Ok(res);
       }
     };
-    let applied = deploy::apply(&plan, &mut res.logs).await?;
+    let applied =
+      deploy::apply(&plan, &target, &mut res.logs).await?;
     for log in res.logs.iter_mut() {
       log.sanitize(&replacers);
     }

@@ -42,6 +42,10 @@ pub struct DeployStack {
   /// Empty means every changed unit.
   #[serde(default)]
   pub services: Vec<String>,
+  /// Rebuild every `.build` in scope without the layer cache: all of the
+  /// stack's with `services` empty, else the ones the named units use.
+  #[serde(default)]
+  pub no_cache: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

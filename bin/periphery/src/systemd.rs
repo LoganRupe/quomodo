@@ -116,6 +116,27 @@ pub async fn needs_start(unit: &str) -> bool {
   }
 }
 
+/// The command line of the service's `ExecStart=`, as systemd has it
+/// after quadlet generated the unit.
+pub async fn exec_start(unit: &str) -> Option<String> {
+  let output = run_standard_command(
+    &format!(
+      "{} show -p ExecStart --value -- {}",
+      systemctl_cmd(),
+      escape(unit.into())
+    ),
+    CommandOptions::default().timeout(Duration::from_secs(10)),
+  )
+  .await;
+  if !output.success() {
+    return None;
+  }
+  // `{ path=/usr/bin/podman ; argv[]=/usr/bin/podman build ... ; ... }`
+  let line = output.stdout.trim();
+  let argv = line.split("argv[]=").nth(1)?;
+  Some(argv.split(" ; ").next().unwrap_or(argv).trim().to_string())
+}
+
 pub async fn journal_tail(unit: &str, lines: u32) -> String {
   let output = run_standard_command(
     &format!(

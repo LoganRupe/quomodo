@@ -2746,6 +2746,12 @@ export interface BatchDeployStack {
 	 * If empty, skips tag filtering.
 	 */
 	tags?: string[];
+	/**
+	 * Rebuild every `.build` in scope without podman's layer cache, so
+	 * steps like `apk upgrade` run again. Containers using a rebuilt image
+	 * restart only if the image changed.
+	 */
+	no_cache?: boolean;
 }
 
 /** Deploys multiple Stacks if changed in parallel that match pattern. Response: [BatchExecutionResponse]. */
@@ -3356,6 +3362,12 @@ export interface DeployStack {
 	 * Note. For Swarm mode Stacks, this field is not supported and will be ignored.
 	 */
 	services?: string[];
+	/**
+	 * Rebuild every `.build` in scope without podman's layer cache, so
+	 * steps like `apk upgrade` run again. Containers using a rebuilt image
+	 * restart only if the image changed.
+	 */
+	no_cache?: boolean;
 }
 
 /**

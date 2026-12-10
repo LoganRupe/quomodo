@@ -296,6 +296,20 @@ pub async fn pull(image: &str) -> Log {
   .await
 }
 
+/// The ID of the local image `image`, if there is one.
+pub async fn image_id(image: &str) -> Option<String> {
+  let output = run_standard_command(
+    &format!(
+      "podman image inspect --format {{{{.Id}}}} -- {}",
+      escape(image.into())
+    ),
+    CommandOptions::default().timeout(Duration::from_secs(30)),
+  )
+  .await;
+  let id = output.stdout.trim();
+  (output.success() && !id.is_empty()).then(|| id.to_string())
+}
+
 // =========
 //  SECRETS
 // =========
