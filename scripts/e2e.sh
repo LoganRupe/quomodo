@@ -779,6 +779,7 @@ REFUSED=$($SAME no-cache same.container) && fail "a no_cache deploy overwrote a 
 echo "$REFUSED" | grep -q 'quomodo-no-cache.conf already exists' || { echo "$REFUSED" | tail -20; fail "the refusal does not name the existing drop-in"; }
 [ "$(hexec sha256sum /etc/containers/systemd/same.build.d/quomodo-no-cache.conf)" = "$SEEDED" ] || fail "the existing drop-in was changed or removed"
 [ "$(hexec podman inspect -f '{{.Id}}' e2e-same)" = "$SAME_ID" ] || fail "a refused rebuild restarted same"
+echo "$REFUSED" | head -1 | grep -q "Write Stack Files" && fail "a refused rebuild wrote the stack files first"
 hexec rm -r /etc/containers/systemd/same.build.d
 $SAME DestroyStack >/dev/null
 echo "unchanged image, container kept; a drop-in it didn't write refused"

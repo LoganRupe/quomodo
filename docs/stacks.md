@@ -104,7 +104,9 @@ example an init container that exits.
 A `.build` only reruns when its files change, and then podman reuses its
 layer cache, so a step like `RUN apk update && apk upgrade` doesn't fetch
 anything new. Pass `no_cache = true` to `DeployStack` (in the UI, tick
-"Rebuild images without cache" in the Deploy dialog) to rebuild every
+"Rebuild images without cache" in the Deploy dialog, or pick "Deploy and
+rebuild images" from the Deploy button's menu on a first deploy or with
+confirm dialogs off) to rebuild every
 `.build` in scope from scratch: all of the stack's, or with `services`,
 the `.build` each named unit's `Image=` points at. For the length of the
 build the agent adds a `PodmanArgs=--no-cache` drop-in,
@@ -113,13 +115,14 @@ build the agent adds a `PodmanArgs=--no-cache` drop-in,
 rootless agent), outside any build context, then removes it. The drop-in
 also sets `RemainAfterExit=yes`, so the build's service stays active after
 the rebuild and restarting a container that needs it doesn't build again.
-If a file is already at that path, the agent refuses to rebuild: an agent
-restarted mid-rebuild can leave one behind, and it has to be removed by
-hand. If a rebuild fails, the deploy fails, but its other restarts still
-run, and a `.build` whose files changed restarts with its containers as in
-a deploy without `no_cache`. The Update's Rebuild Images stage shows the build
+If a file is already at that path, the agent refuses the deploy before
+changing anything: an agent restarted mid-rebuild can leave one behind, and
+it has to be removed by hand. If a rebuild fails, the deploy fails, but its
+other restarts still run, and a `.build` that didn't get to build and whose
+files changed restarts with its containers as in a deploy without
+`no_cache`. The Update's Rebuild Images stage shows the build
 command and the image ID before and after. A container using the image,
-through `Image=<name>.build` or its tag, restarts only if it doesn't
+through `Image=<name>.build` or any of its `ImageTag=`s, restarts only if it doesn't
 already run the rebuilt image, even when the deploy also changed the
 build's files. A rebuild with no time-dependent step can still produce a
 new ID, for example when a package mirror changed, so expect a restart
