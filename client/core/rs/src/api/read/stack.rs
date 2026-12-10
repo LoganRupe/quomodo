@@ -5,8 +5,8 @@ use typeshare::typeshare;
 use crate::entities::{
   SearchCombinator, Timelength, U64,
   stack::{
-    Stack, StackActionState, StackListItem, StackQuery, StackService,
-    StackServiceState, StackSortBy,
+    Stack, StackActionState, StackBuildImage, StackListItem,
+    StackQuery, StackService, StackServiceState, StackSortBy,
   },
   stats::StackStatsRecord,
   update::Log,
@@ -279,6 +279,39 @@ fn default_tail() -> u64 {
 
 #[typeshare]
 pub type GetStackLogResponse = Log;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/ListStackBuildImages",
+  description = "List the images the stack's deployed .build units make, with when each was built.",
+  request_body(content = ListStackBuildImages),
+  responses(
+    (status = 200, description = "The build images", body = ListStackBuildImagesResponse),
+  ),
+)]
+pub fn list_stack_build_images() {}
+
+/// List the images the stack's deployed `.build` units make, with when
+/// the Server built each. Response: [ListStackBuildImagesResponse].
+///
+/// Note. This call asks the Server directly.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(KomodoReadRequest)]
+#[response(ListStackBuildImagesResponse)]
+#[error(mogh_error::Error)]
+pub struct ListStackBuildImages {
+  /// Id or name
+  #[serde(alias = "id", alias = "name")]
+  pub stack: String,
+}
+
+#[typeshare]
+pub type ListStackBuildImagesResponse = Vec<StackBuildImage>;
 
 //
 

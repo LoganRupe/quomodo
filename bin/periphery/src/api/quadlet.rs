@@ -572,6 +572,26 @@ async fn stack_container_names(
   Ok(names)
 }
 
+impl Resolve<crate::api::Args> for InspectBuildImages {
+  async fn resolve(
+    self,
+    _: &crate::api::Args,
+  ) -> anyhow::Result<
+    Vec<komodo_client::entities::stack::StackBuildImage>,
+  > {
+    let mut images = self.images;
+    for image in &mut images {
+      if let Some((id, created)) =
+        podman::image_created(&image.image).await
+      {
+        image.id = Some(id);
+        image.created = created;
+      }
+    }
+    Ok(images)
+  }
+}
+
 impl Resolve<crate::api::Args> for GetStackLog {
   async fn resolve(
     self,

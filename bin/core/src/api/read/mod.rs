@@ -114,6 +114,7 @@ enum ReadRequest {
   GetStack(GetStack),
   GetStackActionState(GetStackActionState),
   GetStackLog(GetStackLog),
+  ListStackBuildImages(ListStackBuildImages),
   SearchStackLog(SearchStackLog),
   ListStacks(ListStacks),
   ListFullStacks(ListFullStacks),

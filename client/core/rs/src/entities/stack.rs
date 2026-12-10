@@ -11,7 +11,7 @@ use crate::deserializers::{
 };
 
 use super::{
-  FileContents, SystemCommand,
+  FileContents, I64, SystemCommand,
   docker::container::{ContainerListItem, ContainerStateStatusEnum},
   resource::{Resource, ResourceListItem, ResourceQuery},
   stats::ContainerUsage,
@@ -500,6 +500,25 @@ pub struct SystemdUnitStatus {
   pub active_state: String,
   pub sub_state: String,
   pub result: String,
+}
+
+/// The image a stack's `.build` unit makes, as its Server has it.
+#[typeshare]
+#[derive(
+  Debug, Clone, Default, PartialEq, Serialize, Deserialize,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct StackBuildImage {
+  /// The unit file, eg `app.build`
+  pub file: String,
+  /// The image tag it makes: its `ImageTag=`, else `localhost/<name>`.
+  pub image: String,
+  /// The image ID, if the Server has the image.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub id: Option<String>,
+  /// When the image was built, unix ms.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub created: Option<I64>,
 }
 
 #[typeshare]

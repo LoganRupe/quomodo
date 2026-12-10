@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use komodo_client::entities::{
   FileContents, SearchCombinator,
   repo::Repo,
-  stack::{QuadletUnit, Stack},
+  stack::{QuadletUnit, Stack, StackBuildImage},
   update::Log,
 };
 use mogh_resolver::Resolve;
@@ -122,6 +122,16 @@ pub struct StackUnits {
 pub struct DestroyStack {
   /// The stack name
   pub stack: String,
+}
+
+//
+
+/// Fill in each image's ID and created time, where the host has it.
+#[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
+#[response(Vec<StackBuildImage>)]
+#[error(anyhow::Error)]
+pub struct InspectBuildImages {
+  pub images: Vec<StackBuildImage>,
 }
 
 //

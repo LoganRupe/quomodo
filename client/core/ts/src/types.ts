@@ -2454,6 +2454,20 @@ export type ServerListItem = ResourceListItem<ServerListItemInfo>;
 
 export type ListServersResponse = ServerListItem[];
 
+/** The image a stack's `.build` unit makes, as its Server has it. */
+export interface StackBuildImage {
+	/** The unit file, eg `app.build` */
+	file: string;
+	/** The image tag it makes: its `ImageTag=`, else `localhost/<name>`. */
+	image: string;
+	/** The image ID, if the Server has the image. */
+	id?: string;
+	/** When the image was built, unix ms. */
+	created?: I64;
+}
+
+export type ListStackBuildImagesResponse = StackBuildImage[];
+
 export type ListStackServicesResponse = StackService[];
 
 export enum StackState {
@@ -4839,6 +4853,17 @@ export interface ListServers {
 	sort_desc?: boolean;
 }
 
+/**
+ * List the images the stack's deployed `.build` units make, with when
+ * the Server built each. Response: [ListStackBuildImagesResponse].
+ * 
+ * Note. This call asks the Server directly.
+ */
+export interface ListStackBuildImages {
+	/** Id or name */
+	stack: string;
+}
+
 /** Lists a specific stacks services (the containers). Response: [ListStackServicesResponse]. */
 export interface ListStackServices {
 	/** Id or name */
@@ -5965,6 +5990,7 @@ export type ReadRequest =
 	| { type: "GetStack", params: GetStack }
 	| { type: "GetStackActionState", params: GetStackActionState }
 	| { type: "GetStackLog", params: GetStackLog }
+	| { type: "ListStackBuildImages", params: ListStackBuildImages }
 	| { type: "SearchStackLog", params: SearchStackLog }
 	| { type: "ListStacks", params: ListStacks }
 	| { type: "ListFullStacks", params: ListFullStacks }

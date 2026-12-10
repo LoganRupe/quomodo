@@ -25,6 +25,7 @@ export type ReadResponses = {
     GetStack: Types.GetStackResponse;
     GetStackActionState: Types.GetStackActionStateResponse;
     GetStackLog: Types.GetStackLogResponse;
+    ListStackBuildImages: Types.ListStackBuildImagesResponse;
     SearchStackLog: Types.SearchStackLogResponse;
     ListStacks: Types.ListStacksResponse;
     ListFullStacks: Types.ListFullStacksResponse;

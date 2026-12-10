@@ -13,8 +13,9 @@ use komodo_client::{
   entities::{
     permission::PermissionLevel,
     stack::{
-      Stack, StackActionState, StackListItem, StackQuery,
-      StackService, StackSortBy, StackState,
+      QuadletKind, Stack, StackActionState, StackBuildImage,
+      StackListItem, StackQuery, StackService, StackSortBy,
+      StackState,
     },
     stats::{ContainerUsage, StackStatsRecord, StackUsage},
   },
@@ -293,6 +294,41 @@ impl Resolve<ReadArgs> for GetStackLog {
       .context("Failed to get stack log from periphery")?;
 
     Ok(log)
+  }
+}
+
+impl Resolve<ReadArgs> for ListStackBuildImages {
+  async fn resolve(
+    self,
+    ReadArgs { user }: &ReadArgs,
+  ) -> mogh_error::Result<ListStackBuildImagesResponse> {
+    let (stack, server) = setup_stack_execution(
+      &self.stack,
+      user,
+      PermissionLevel::Read.into(),
+    )
+    .await?;
+    let images = stack
+      .info
+      .deployed_units
+      .unwrap_or_default()
+      .into_iter()
+      .filter(|u| u.kind == QuadletKind::Build)
+      .map(|u| StackBuildImage {
+        file: u.file,
+        image: u.name,
+        ..Default::default()
+      })
+      .collect::<Vec<_>>();
+    if images.is_empty() {
+      return Ok(images);
+    }
+    let images = periphery_client(&server)
+      .await?
+      .request(quadlet::InspectBuildImages { images })
+      .await
+      .context("Failed to inspect build images on periphery")?;
+    Ok(images)
   }
 }
 

@@ -130,14 +130,6 @@ impl Resolve<ExecuteArgs> for DeployStack {
         ),
       ))
     }
-    if self.no_cache {
-      update.logs.push(Log::simple(
-        "Rebuild Images",
-        String::from(
-          "Requested: every .build in scope rebuilds without cache",
-        ),
-      ))
-    }
 
     let git_token =
       stack_git_token(&mut stack, repo.as_mut()).await?;

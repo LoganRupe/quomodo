@@ -65,6 +65,7 @@ pub enum PeripheryRequest {
   // Stack (Read)
   GetStackLog(GetStackLog),
   GetStackLogSearch(GetStackLogSearch),
+  InspectBuildImages(InspectBuildImages),
 
   // Stack (Write)
   DeployStack(DeployStack),
