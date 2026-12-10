@@ -11,7 +11,7 @@ use anyhow::{Context, anyhow};
 use komodo_client::entities::{stack::QuadletKind, update::Log};
 
 use super::{sha256_hex, state::StackState, unit::base_name};
-use crate::{podman, systemd};
+use crate::{config::periphery_config, podman, systemd};
 use quadlet::prepare::Prepared;
 
 /// What the deploy will do to systemd units.
@@ -55,9 +55,23 @@ pub struct Rebuild {
   pub service: String,
   /// The image tag it makes.
   pub image: String,
-  /// Services using the image that restart only if the rebuild changes
-  /// it. Ones restarting anyway are not listed.
-  pub dependents: Vec<String>,
+  /// Containers using the image that restart only if they don't run
+  /// the rebuilt image already. Ones restarting anyway are not listed.
+  pub dependents: Vec<Dependent>,
+  /// Whether this deploy changed the build's files. If the rebuild
+  /// fails, the build and its dependents then restart as in a deploy
+  /// without `no_cache`, so the saved state never claims a change that
+  /// nothing restarted for.
+  pub inputs_changed: bool,
+}
+
+/// A container a [Rebuild] may restart.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Dependent {
+  /// Its service, eg `app.service`.
+  pub service: String,
+  /// Its container name.
+  pub container: String,
 }
 
 const ONE_SHOT: &str = "one-shot, not started: the new file applies from its next run, started by its timer or a unit that needs it";
@@ -250,8 +264,11 @@ fn plan_changes(
     .map(|u| u.unit.file.as_str())
     .collect::<BTreeSet<_>>();
 
-  // Expand to dependents of changed non-runnable units.
+  // Expand to dependents of changed non-runnable units. `changed` leaves
+  // out units that restart only because a `.build` they use changed: a
+  // `no_cache` deploy restarts those only if the rebuilt image differs.
   let mut to_restart = BTreeSet::<&str>::new();
+  let mut changed = BTreeSet::<String>::new();
   for file in &changed_units {
     let Some(u) = by_file.get(file) else { continue };
     match u.unit.kind {
@@ -270,6 +287,7 @@ fn plan_changes(
           .iter()
           .filter(|d| d.deps.iter().any(|dep| dep == file))
         {
+          changed.insert(d.unit.file.clone());
           if to_restart.insert(d.unit.file.as_str()) {
             plan.reasons.push(format!(
               "{}: depends on changed {file}",
@@ -280,10 +298,14 @@ fn plan_changes(
       }
       QuadletKind::Image | QuadletKind::Build => {
         to_restart.insert(file);
+        let via_build = u.unit.kind == QuadletKind::Build;
         for d in units
           .iter()
           .filter(|d| d.deps.iter().any(|dep| dep == file))
         {
+          if !via_build {
+            changed.insert(d.unit.file.clone());
+          }
           if to_restart.insert(d.unit.file.as_str()) {
             plan.reasons.push(format!(
               "{}: depends on changed {file}",
@@ -294,11 +316,7 @@ fn plan_changes(
       }
     }
   }
-
-  let changed = to_restart
-    .iter()
-    .map(|f| f.to_string())
-    .collect::<BTreeSet<_>>();
+  changed.extend(changed_units.iter().map(|f| f.to_string()));
   if !services.is_empty() {
     // Restrict to the requested units, but always include them.
     to_restart.retain(|f| forced.contains(f));
@@ -464,10 +482,14 @@ fn add_rebuilds(
       {
         continue;
       }
-      dependents.push(d.unit.service.clone());
+      dependents.push(Dependent {
+        service: d.unit.service.clone(),
+        container: d.unit.name.clone(),
+      });
       conditional.insert(d.unit.service.clone());
     }
     plan.rebuild.push(Rebuild {
+      inputs_changed: changed.contains(&b.unit.file),
       file: b.unit.file.clone(),
       service,
       image: b.unit.name.clone(),
@@ -484,9 +506,15 @@ fn uses_build(
   unit: &quadlet::unit::ParsedUnit,
   build: &quadlet::unit::ParsedUnit,
 ) -> bool {
-  unit.deps.iter().any(|dep| {
+  let by_unit = unit.deps.iter().any(|dep| {
     dep == &build.unit.file || dep == base_name(&build.unit.file)
-  }) && unit.unit.image.ends_with(".build")
+  }) && unit.unit.image.ends_with(".build");
+  by_unit
+    || (unit.unit.kind != QuadletKind::Build
+      && !unit.unit.image.is_empty()
+      && !build.unit.name.is_empty()
+      && quadlet::unit::normalize_image(&unit.unit.image)
+        == quadlet::unit::normalize_image(&build.unit.name))
 }
 
 /// Write the prepared files under the target directory, copy the blobs
@@ -688,20 +716,27 @@ pub async fn create_secrets(
 /// of the build.
 pub const NO_CACHE_DROP_IN: &str = "quomodo-no-cache.conf";
 
-/// Where the `no_cache` drop-in for the `.build` at `file` (relative to
-/// the stack's quadlet directory `target`) goes: quadlet reads
-/// `<unit>.d/*.conf` next to the unit.
-pub fn no_cache_drop_in(target: &Path, file: &str) -> PathBuf {
-  target.join(format!("{file}.d")).join(NO_CACHE_DROP_IN)
+/// Where the `no_cache` drop-in for the `.build` at `file` goes: in
+/// `<unit>.d` at the top of the agent's quadlet directory `root`, which
+/// quadlet reads drop-ins from for a unit in any of its subdirectories
+/// (podman 5.2 doesn't read them from `/run/containers/systemd`). Not
+/// in the stack's directory: there it would be in the build context of a
+/// `.build` whose context is the unit's directory, and in the image.
+pub fn no_cache_drop_in(root: &Path, file: &str) -> PathBuf {
+  root
+    .join(format!("{}.d", base_name(file)))
+    .join(NO_CACHE_DROP_IN)
 }
 
 /// Run each `.build` in `plan.rebuild` once with `--no-cache`, through a
 /// quadlet drop-in adding `PodmanArgs=--no-cache` that is removed right
-/// after. Adds the dependents of each image that changed to `restart`
-/// (and `wait`). Returns false if a build failed.
+/// after. Adds each dependent whose container doesn't run the rebuilt
+/// image to `restart` (and `wait`), so one left on an old image by an
+/// earlier failed deploy restarts too. On a failure, the builds not done
+/// whose files changed restart with their dependents, as in a deploy
+/// without `no_cache`. Returns false if a rebuild failed.
 async fn rebuild_images(
   plan: &Plan,
-  target: &Path,
   restart: &mut Vec<String>,
   wait: &mut Vec<String>,
   logs: &mut Vec<Log>,
@@ -709,43 +744,33 @@ async fn rebuild_images(
   let start_ts = komodo_client::entities::komodo_timestamp();
   let mut out = Vec::new();
   let mut failed = None;
-  for rebuild in &plan.rebuild {
-    let before = podman::image_id(&rebuild.image).await;
-    let result =
-      run_without_cache(rebuild, target, plan.timeout, &mut out)
-        .await;
-    if let Err(e) = result {
+  for (i, rebuild) in plan.rebuild.iter().enumerate() {
+    if let Err(e) =
+      rebuild_one(plan, rebuild, restart, wait, &mut out).await
+    {
       out.push(format!("{}: {e:#}", rebuild.file));
       failed = Some(rebuild.service.clone());
-      break;
-    }
-    let after = podman::image_id(&rebuild.image).await;
-    out.push(format!(
-      "{}: {} -> {}",
-      rebuild.image,
-      before.as_deref().map(short_id).unwrap_or("none"),
-      after.as_deref().map(short_id).unwrap_or("none"),
-    ));
-    if before.is_some() && before == after {
-      let id = short_id(after.as_deref().unwrap_or_default());
-      for service in &rebuild.dependents {
+      for r in plan.rebuild[i..].iter().filter(|r| r.inputs_changed) {
         out.push(format!(
-          "image unchanged ({id}), {service} not restarted"
+          "{}: its files changed, restarting it and its dependents with the cache",
+          r.file
         ));
-      }
-    } else {
-      for service in &rebuild.dependents {
-        out.push(format!("image changed, restarting {service}"));
-        restart.push(service.clone());
-        if !plan.oneshot.contains(service) {
-          wait.push(service.clone());
+        restart.push(r.service.clone());
+        for Dependent { service, .. } in &r.dependents {
+          restart.push(service.clone());
+          if !plan.oneshot.contains(service) {
+            wait.push(service.clone());
+          }
         }
       }
+      break;
     }
     out.push(String::new());
   }
   restart.sort();
   restart.dedup();
+  wait.sort();
+  wait.dedup();
   let mut log = Log {
     stage: String::from("Rebuild Images"),
     start_ts,
@@ -766,24 +791,115 @@ async fn rebuild_images(
   true
 }
 
-/// Restart the build's service with the no-cache drop-in in place, then
-/// remove the drop-in whatever happened.
+/// Rebuild one image and queue the restarts it needs.
+async fn rebuild_one(
+  plan: &Plan,
+  rebuild: &Rebuild,
+  restart: &mut Vec<String>,
+  wait: &mut Vec<String>,
+  out: &mut Vec<String>,
+) -> anyhow::Result<()> {
+  let before = podman::image_id(&rebuild.image).await;
+  run_without_cache(rebuild, plan.timeout, out).await?;
+  let after =
+    podman::image_id(&rebuild.image).await.with_context(|| {
+      format!(
+        "the build succeeded but {} is not in local storage",
+        rebuild.image
+      )
+    })?;
+  out.push(format!(
+    "{}: {} -> {}",
+    rebuild.image,
+    before.as_deref().map(short_id).unwrap_or("none"),
+    short_id(&after),
+  ));
+  let mut queue = Vec::new();
+  for Dependent { service, container } in &rebuild.dependents {
+    match podman::container_image_id(container).await? {
+      Some(id) if full_id(&id) == full_id(&after) => {
+        out.push(format!(
+          "image unchanged ({}), {service} not restarted",
+          short_id(&after)
+        ));
+        continue;
+      }
+      Some(_) => {
+        out.push(format!("image changed, restarting {service}"))
+      }
+      None => out.push(format!(
+        "no container {container}, starting {service}"
+      )),
+    }
+    queue.push(service);
+  }
+  for service in queue {
+    restart.push(service.clone());
+    if !plan.oneshot.contains(service) {
+      wait.push(service.clone());
+    }
+  }
+  Ok(())
+}
+
+/// What the `no_cache` drop-in holds. `RemainAfterExit=yes` keeps the
+/// build's service active once it has run, so restarting a container that
+/// `Requires=` it doesn't run the build again, with the cache, after the
+/// drop-in is gone. The service stays active until it is next restarted or
+/// stopped, as a deploy that rebuilds it does.
+const NO_CACHE_DROP_IN_CONTENTS: &str =
+  "[Build]\nPodmanArgs=--no-cache\n[Service]\nRemainAfterExit=yes\n";
+
+/// Run the build's service with the no-cache drop-in in place, then remove
+/// the drop-in whatever happened. The service is stopped first, without
+/// stopping the containers that `Requires=` it, so `start` runs it again
+/// even if it is still active; `start` also starts what the build needs
+/// (its network, say), where `restart` would carry over to the containers.
 async fn run_without_cache(
   rebuild: &Rebuild,
-  target: &Path,
   timeout: Duration,
   out: &mut Vec<String>,
 ) -> anyhow::Result<()> {
-  let drop_in = no_cache_drop_in(target, &rebuild.file);
+  let drop_in =
+    no_cache_drop_in(&periphery_config().quadlet_dir, &rebuild.file);
   let dir = drop_in.parent().context("drop-in has no parent")?;
   tokio::fs::create_dir_all(dir)
     .await
     .with_context(|| format!("Failed to create {}", dir.display()))?;
-  tokio::fs::write(&drop_in, "[Build]\nPodmanArgs=--no-cache\n")
-    .await
-    .with_context(|| {
-      format!("Failed to write {}", drop_in.display())
-    })?;
+  // Never overwrite, and so never remove, a file already there, even one
+  // an interrupted rebuild left: nothing proves which it is.
+  let created = tokio::fs::OpenOptions::new()
+    .write(true)
+    .create_new(true)
+    .open(&drop_in)
+    .await;
+  match created {
+    Ok(mut file) => {
+      use tokio::io::AsyncWriteExt;
+      let written = async {
+        file.write_all(NO_CACHE_DROP_IN_CONTENTS.as_bytes()).await?;
+        file.flush().await
+      }
+      .await;
+      if let Err(e) = written {
+        let _ = tokio::fs::remove_file(&drop_in).await;
+        return Err(e).with_context(|| {
+          format!("Failed to write {}", drop_in.display())
+        });
+      }
+    }
+    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+      return Err(anyhow!(
+        "{} already exists. A rebuild interrupted by an agent restart can leave it; check no rebuild is running, remove it, and deploy again",
+        drop_in.display()
+      ));
+    }
+    Err(e) => {
+      return Err(e).with_context(|| {
+        format!("Failed to create {}", drop_in.display())
+      });
+    }
+  }
   let result = async {
     let reload = systemd::daemon_reload().await;
     if !reload.success {
@@ -794,24 +910,32 @@ async fn run_without_cache(
       .unwrap_or_default();
     if !command.contains("--no-cache") {
       return Err(anyhow!(
-        "quadlet did not apply the drop-in {} (podman 4.8 or newer reads .build drop-ins). ExecStart: {command}",
+        "quadlet did not apply the drop-in {}. ExecStart: {command}",
         drop_in.display()
       ));
     }
     out.push(format!("{}: {command}", rebuild.file));
-    // Quadlet gives the containers using the image `Requires=` on the
-    // build, which would carry this restart over to them whether the image
-    // changed or not. They restart after, and only if it did.
+    let services = std::slice::from_ref(&rebuild.service);
     let log = systemd::systemctl(
       "Rebuild Image",
-      "restart --job-mode=ignore-dependencies",
-      std::slice::from_ref(&rebuild.service),
+      "stop --job-mode=ignore-dependencies",
+      services,
       timeout,
     )
     .await;
     if !log.success {
       return Err(anyhow!(
-        "systemctl restart {} failed: {}",
+        "systemctl stop {} failed: {}",
+        rebuild.service,
+        log.stderr.trim()
+      ));
+    }
+    let log =
+      systemd::systemctl("Rebuild Image", "start", services, timeout)
+        .await;
+    if !log.success {
+      return Err(anyhow!(
+        "systemctl start {} failed: {}",
         rebuild.service,
         log.stderr.trim()
       ));
@@ -819,7 +943,10 @@ async fn run_without_cache(
     Ok(())
   }
   .await;
-  let removed = tokio::fs::remove_file(&drop_in).await;
+  let removed = match tokio::fs::remove_file(&drop_in).await {
+    Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+    _ => Ok(()),
+  };
   // Leaves `<unit>.d` if something else is in it.
   let _ = tokio::fs::remove_dir(dir).await;
   let reload = systemd::daemon_reload().await;
@@ -835,17 +962,21 @@ async fn run_without_cache(
   result
 }
 
+/// An image ID without its `sha256:` prefix.
+fn full_id(id: &str) -> &str {
+  id.strip_prefix("sha256:").unwrap_or(id)
+}
+
 /// The first 12 characters of an image ID, as podman shows it.
 fn short_id(id: &str) -> &str {
-  let id = id.strip_prefix("sha256:").unwrap_or(id);
+  let id = full_id(id);
   &id[..id.len().min(12)]
 }
 
-/// Apply the plan. Returns Ok(false) when a unit failed to come up.
-/// `target` is the stack's quadlet directory.
+/// Apply the plan. Returns Ok(false) when a unit failed to come up or a
+/// rebuild without cache failed.
 pub async fn apply(
   plan: &Plan,
-  target: &Path,
   logs: &mut Vec<Log>,
 ) -> anyhow::Result<bool> {
   if !plan.reasons.is_empty() || !plan.warnings.is_empty() {
@@ -878,12 +1009,10 @@ pub async fn apply(
 
   let mut restart = plan.restart.clone();
   let mut wait = plan.wait.clone();
-  if !plan.rebuild.is_empty()
-    && !rebuild_images(plan, target, &mut restart, &mut wait, logs)
-      .await
-  {
-    return Ok(false);
-  }
+  // A failed rebuild still lets the other restarts run: the state saved
+  // after this deploy says they are done.
+  let rebuilt = plan.rebuild.is_empty()
+    || rebuild_images(plan, &mut restart, &mut wait, logs).await;
 
   if !restart.is_empty() {
     let log = systemd::systemctl(
@@ -945,7 +1074,7 @@ pub async fn apply(
       "Units",
       String::from("No units needed a restart"),
     ));
-    return Ok(true);
+    return Ok(rebuilt);
   }
   wait.sort();
   wait.dedup();
@@ -963,7 +1092,7 @@ pub async fn apply(
         }
       ),
     ));
-    Ok(true)
+    Ok(rebuilt)
   } else {
     logs.push(Log::error(
       "Units",
@@ -1412,7 +1541,11 @@ mod tests {
         file: "app.build".into(),
         service: "app-build.service".into(),
         image: "localhost/app".into(),
-        dependents: vec!["app.service".into()],
+        dependents: vec![Dependent {
+          service: "app.service".into(),
+          container: "systemd-app".into(),
+        }],
+        inputs_changed: false,
       }]
     );
     // Nothing restarts up front: app restarts only if the image changes.
@@ -1424,8 +1557,8 @@ mod tests {
         .any(|r| r == "app.build: rebuild without cache requested")
     );
 
-    // A changed Containerfile restarts app anyway; the build itself
-    // runs once, in the rebuild.
+    // A changed Containerfile: the build runs once, in the rebuild, and
+    // app restarts only if the rebuilt image differs.
     let mut changed = build_stack();
     changed
       .write
@@ -1437,14 +1570,54 @@ mod tests {
       .filter_map(|(k, v)| parse_unit(k, v))
       .collect();
     let plan = super::plan(&changed, Some(&s), &[], true);
-    assert_eq!(plan.restart, vec!["app.service"]);
+    assert!(plan.restart.is_empty(), "{:?}", plan.restart);
     assert_eq!(plan.rebuild.len(), 1);
-    assert!(plan.rebuild[0].dependents.is_empty());
+    assert_eq!(plan.rebuild[0].dependents.len(), 1);
+    assert!(plan.rebuild[0].inputs_changed);
+    // Without no_cache the same change restarts both, as before.
+    let plain = super::plan(&changed, Some(&s), &[], false);
+    assert_eq!(
+      plain.restart,
+      vec!["app-build.service", "app.service"]
+    );
 
     // First deploy: everything restarts anyway, after the rebuild.
     let first = super::plan(&p, None, &[], true);
     assert_eq!(first.restart, vec!["app.service", "solo.service"]);
     assert!(first.rebuild[0].dependents.is_empty());
+  }
+
+  #[test]
+  fn no_cache_restarts_a_container_using_the_build_by_tag() {
+    let mut p = build_stack();
+    p.write.insert(
+      "tagged.container".into(),
+      "[Container]\nImage=localhost/app\n".into(),
+    );
+    p.write.insert(
+      "other.container".into(),
+      "[Container]\nImage=localhost/app:v2\n".into(),
+    );
+    p.write.insert(
+      "short.container".into(),
+      "[Container]\nImage=app:latest\n".into(),
+    );
+    p.units = p
+      .write
+      .iter()
+      .filter_map(|(k, v)| parse_unit(k, v))
+      .collect();
+    let s = state(&p);
+    let plan = plan(&p, Some(&s), &[], true);
+    let services = plan.rebuild[0]
+      .dependents
+      .iter()
+      .map(|d| d.service.as_str())
+      .collect::<Vec<_>>();
+    assert_eq!(
+      services,
+      vec!["app.service", "short.service", "tagged.service"]
+    );
   }
 
   #[test]
@@ -1473,7 +1646,11 @@ mod tests {
         file: "app.build".into(),
         service: "app-build.service".into(),
         image: "localhost/app".into(),
-        dependents: vec!["app.service".into()],
+        dependents: vec![Dependent {
+          service: "app.service".into(),
+          container: "systemd-app".into(),
+        }],
+        inputs_changed: false,
       }]
     );
     // The requested restart now waits on the image changing.
@@ -1519,10 +1696,15 @@ mod tests {
   }
 
   #[test]
-  fn no_cache_drop_in_sits_next_to_the_unit() {
+  fn no_cache_drop_in_is_outside_the_stack_directory() {
     assert_eq!(
-      no_cache_drop_in(Path::new("/q/stack"), "sub/app.build"),
-      Path::new("/q/stack/sub/app.build.d/quomodo-no-cache.conf")
+      no_cache_drop_in(
+        Path::new("/etc/containers/systemd"),
+        "sub/app.build"
+      ),
+      Path::new(
+        "/etc/containers/systemd/app.build.d/quomodo-no-cache.conf"
+      )
     );
   }
 

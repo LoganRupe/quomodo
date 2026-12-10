@@ -310,6 +310,44 @@ pub async fn image_id(image: &str) -> Option<String> {
   (output.success() && !id.is_empty()).then(|| id.to_string())
 }
 
+/// The ID of the image the container `name` runs, or None if there is no
+/// such container. An error when podman can't tell.
+pub async fn container_image_id(
+  name: &str,
+) -> anyhow::Result<Option<String>> {
+  let exists = run_standard_command(
+    &format!("podman container exists -- {}", escape(name.into())),
+    CommandOptions::default().timeout(Duration::from_secs(30)),
+  )
+  .await;
+  match exists.status.code() {
+    Some(0) => {}
+    Some(1) => return Ok(None),
+    _ => {
+      return Err(anyhow::anyhow!(
+        "podman container exists {name} failed: {}",
+        exists.stderr.trim()
+      ));
+    }
+  }
+  let output = run_standard_command(
+    &format!(
+      "podman container inspect --format {{{{.Image}}}} -- {}",
+      escape(name.into())
+    ),
+    CommandOptions::default().timeout(Duration::from_secs(30)),
+  )
+  .await;
+  let id = output.stdout.trim();
+  if !output.success() || id.is_empty() {
+    return Err(anyhow::anyhow!(
+      "podman container inspect {name} failed: {}",
+      output.stderr.trim()
+    ));
+  }
+  Ok(Some(id.to_string()))
+}
+
 /// The ID of the local image `image` and when it was created (unix ms),
 /// if there is one.
 pub async fn image_created(

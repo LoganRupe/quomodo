@@ -450,7 +450,7 @@ fn build_making<'a>(
 
 /// An image reference as podman stores a local build: a name with no
 /// registry gets `localhost/`, and no tag or digest means `:latest`.
-fn normalize_image(image: &str) -> String {
+pub fn normalize_image(image: &str) -> String {
   let image = image.trim();
   let (first, _) = image.split_once('/').unwrap_or(("", image));
   let has_registry = first == "localhost"

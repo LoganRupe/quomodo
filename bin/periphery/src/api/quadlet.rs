@@ -301,8 +301,7 @@ impl Resolve<crate::api::Args> for DeployStack {
         return Ok(res);
       }
     };
-    let applied =
-      deploy::apply(&plan, &target, &mut res.logs).await?;
+    let applied = deploy::apply(&plan, &mut res.logs).await?;
     for log in res.logs.iter_mut() {
       log.sanitize(&replacers);
     }
