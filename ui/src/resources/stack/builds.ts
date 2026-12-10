@@ -47,9 +47,12 @@ export const buildsInScope = (
       (b) => b.file === image || baseName(b.file) === image,
     );
   }
-  // Image= naming a build's tag uses the build too.
-  return builds.filter(
-    (b) => !!b.name && normalizeImage(b.name) === normalizeImage(image),
+  // Image= naming one of a build's tags uses the build too.
+  const wanted = normalizeImage(image);
+  return builds.filter((b) =>
+    (b.tags?.length ? b.tags : [b.name]).some(
+      (tag) => !!tag && normalizeImage(tag) === wanted,
+    ),
   );
 };
 

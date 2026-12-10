@@ -74,8 +74,9 @@ export const DeployStack = ({
     deploy({ stack: id, services: service ? [service] : [], no_cache });
   const buildNames = builds.map(buildFileName);
 
-  if (deployed && noConfirm && builds.length) {
-    // No dialog to hold the checkbox: the rebuild is a menu choice.
+  if (builds.length && (noConfirm || !deployed)) {
+    // No dialog to hold the checkbox (confirm dialogs are off, or a first
+    // deploy, which never asks): the rebuild is a menu choice.
     return (
       <Group gap={0} wrap="nowrap">
         <ConfirmButton
