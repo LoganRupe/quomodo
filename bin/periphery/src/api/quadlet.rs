@@ -271,6 +271,13 @@ impl Resolve<crate::api::Args> for DeployStack {
     // so nothing can start against a secret that does not exist.
     let plan =
       deploy::plan(&prepared, previous.as_ref(), &services, no_cache);
+    let collisions = deploy::drop_in_collisions(&plan);
+    if !collisions.is_empty() {
+      res
+        .logs
+        .push(Log::error("Rebuild Images", collisions.join("\n")));
+      return Ok(res);
+    }
     if let Err(e) = deploy::create_secrets(
       &prepared,
       previous.as_ref(),

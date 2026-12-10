@@ -509,12 +509,17 @@ fn uses_build(
   let by_unit = unit.deps.iter().any(|dep| {
     dep == &build.unit.file || dep == base_name(&build.unit.file)
   }) && unit.unit.image.ends_with(".build");
-  by_unit
-    || (unit.unit.kind != QuadletKind::Build
-      && !unit.unit.image.is_empty()
-      && !build.unit.name.is_empty()
-      && quadlet::unit::normalize_image(&unit.unit.image)
-        == quadlet::unit::normalize_image(&build.unit.name))
+  if by_unit {
+    return true;
+  }
+  if unit.unit.kind == QuadletKind::Build
+    || unit.unit.image.is_empty()
+  {
+    return false;
+  }
+  let image = quadlet::unit::normalize_image(&unit.unit.image);
+  quadlet::unit::build_tags(&build.unit)
+    .any(|tag| quadlet::unit::normalize_image(tag) == image)
 }
 
 /// Write the prepared files under the target directory, copy the blobs
@@ -745,12 +750,17 @@ async fn rebuild_images(
   let mut out = Vec::new();
   let mut failed = None;
   for (i, rebuild) in plan.rebuild.iter().enumerate() {
-    if let Err(e) =
+    if let Err(RebuildFailed { built, error }) =
       rebuild_one(plan, rebuild, restart, wait, &mut out).await
     {
-      out.push(format!("{}: {e:#}", rebuild.file));
+      out.push(format!("{}: {error:#}", rebuild.file));
       failed = Some(rebuild.service.clone());
-      for r in plan.rebuild[i..].iter().filter(|r| r.inputs_changed) {
+      // Only builds that didn't run fall back; a build that ran, or found
+      // a drop-in it didn't write, doesn't run again.
+      let rest = if built { i + 1 } else { i };
+      for r in
+        plan.rebuild[rest..].iter().filter(|r| r.inputs_changed)
+      {
         out.push(format!(
           "{}: its files changed, restarting it and its dependents with the cache",
           r.file
@@ -791,6 +801,43 @@ async fn rebuild_images(
   true
 }
 
+/// Why [rebuild_one] failed. `built` is true once the build has run, or
+/// when it must not run with the cache instead (a drop-in it didn't write).
+struct RebuildFailed {
+  built: bool,
+  error: anyhow::Error,
+}
+
+/// A file already at the drop-in path.
+#[derive(Debug)]
+struct DropInExists(PathBuf);
+
+impl std::fmt::Display for DropInExists {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    write!(
+      f,
+      "{} already exists. A rebuild interrupted by an agent restart can leave it; check no rebuild is running, remove it, and deploy again",
+      self.0.display()
+    )
+  }
+}
+
+impl std::error::Error for DropInExists {}
+
+/// The drop-in paths of `plan`'s rebuilds that already hold a file. A
+/// deploy checks this before it changes anything.
+pub fn drop_in_collisions(plan: &Plan) -> Vec<String> {
+  plan
+    .rebuild
+    .iter()
+    .map(|r| {
+      no_cache_drop_in(&periphery_config().quadlet_dir, &r.file)
+    })
+    .filter(|p| p.symlink_metadata().is_ok())
+    .map(|p| DropInExists(p).to_string())
+    .collect()
+}
+
 /// Rebuild one image and queue the restarts it needs.
 async fn rebuild_one(
   plan: &Plan,
@@ -798,16 +845,24 @@ async fn rebuild_one(
   restart: &mut Vec<String>,
   wait: &mut Vec<String>,
   out: &mut Vec<String>,
-) -> anyhow::Result<()> {
+) -> Result<(), RebuildFailed> {
   let before = podman::image_id(&rebuild.image).await;
-  run_without_cache(rebuild, plan.timeout, out).await?;
-  let after =
-    podman::image_id(&rebuild.image).await.with_context(|| {
+  run_without_cache(rebuild, plan.timeout, out)
+    .await
+    .map_err(|error| RebuildFailed {
+      built: error.downcast_ref::<DropInExists>().is_some(),
+      error,
+    })?;
+  let built = |error| RebuildFailed { built: true, error };
+  let after = podman::image_id(&rebuild.image)
+    .await
+    .with_context(|| {
       format!(
         "the build succeeded but {} is not in local storage",
         rebuild.image
       )
-    })?;
+    })
+    .map_err(built)?;
   out.push(format!(
     "{}: {} -> {}",
     rebuild.image,
@@ -816,7 +871,10 @@ async fn rebuild_one(
   ));
   let mut queue = Vec::new();
   for Dependent { service, container } in &rebuild.dependents {
-    match podman::container_image_id(container).await? {
+    match podman::container_image_id(container)
+      .await
+      .map_err(built)?
+    {
       Some(id) if full_id(&id) == full_id(&after) => {
         out.push(format!(
           "image unchanged ({}), {service} not restarted",
@@ -889,10 +947,7 @@ async fn run_without_cache(
       }
     }
     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-      return Err(anyhow!(
-        "{} already exists. A rebuild interrupted by an agent restart can leave it; check no rebuild is running, remove it, and deploy again",
-        drop_in.display()
-      ));
+      return Err(DropInExists(drop_in).into());
     }
     Err(e) => {
       return Err(e).with_context(|| {
@@ -908,7 +963,7 @@ async fn run_without_cache(
     let command = systemd::exec_start(&rebuild.service)
       .await
       .unwrap_or_default();
-    if !command.contains("--no-cache") {
+    if !no_cache_enabled(&command) {
       return Err(anyhow!(
         "quadlet did not apply the drop-in {}. ExecStart: {command}",
         drop_in.display()
@@ -960,6 +1015,21 @@ async fn run_without_cache(
     ));
   }
   result
+}
+
+/// Whether a `podman build` command line builds without cache: its last
+/// `--no-cache` flag, as podman reads it, is on.
+fn no_cache_enabled(command: &str) -> bool {
+  command
+    .split_whitespace()
+    .filter_map(|arg| match arg {
+      "--no-cache" => Some(true),
+      _ => arg
+        .strip_prefix("--no-cache=")
+        .map(|v| matches!(v, "true" | "1" | "yes")),
+    })
+    .next_back()
+    .unwrap_or(false)
 }
 
 /// An image ID without its `sha256:` prefix.
@@ -1588,6 +1658,19 @@ mod tests {
   }
 
   #[test]
+  fn no_cache_flag_reads_the_last_one() {
+    assert!(no_cache_enabled("/usr/bin/podman build --no-cache ctx"));
+    assert!(no_cache_enabled("podman build --no-cache=true ctx"));
+    assert!(!no_cache_enabled("podman build ctx"));
+    assert!(!no_cache_enabled(
+      "podman build --no-cache --no-cache=false ctx"
+    ));
+    assert!(no_cache_enabled(
+      "podman build --no-cache=false --no-cache ctx"
+    ));
+  }
+
+  #[test]
   fn no_cache_restarts_a_container_using_the_build_by_tag() {
     let mut p = build_stack();
     p.write.insert(
@@ -1601,6 +1684,15 @@ mod tests {
     p.write.insert(
       "short.container".into(),
       "[Container]\nImage=app:latest\n".into(),
+    );
+    // A second ImageTag= on the build.
+    p.write.insert(
+      "app.build".into(),
+      format!("{APP_BUILD}ImageTag=registry.example.com/app:v1\n"),
+    );
+    p.write.insert(
+      "mirror.container".into(),
+      "[Container]\nImage=registry.example.com/app:v1\n".into(),
     );
     p.units = p
       .write
@@ -1616,7 +1708,12 @@ mod tests {
       .collect::<Vec<_>>();
     assert_eq!(
       services,
-      vec!["app.service", "short.service", "tagged.service"]
+      vec![
+        "app.service",
+        "mirror.service",
+        "short.service",
+        "tagged.service"
+      ]
     );
   }
 

@@ -1648,6 +1648,11 @@ export interface QuadletUnit {
 	 * backup a timer starts. A deploy doesn't start it unless named.
 	 */
 	runs_and_exits?: boolean;
+	/**
+	 * For `.build` units, every `ImageTag=`, in order. `name` is the first,
+	 * or `localhost/{stem}` when there is none.
+	 */
+	tags?: string[];
 }
 
 export interface StackInfo {

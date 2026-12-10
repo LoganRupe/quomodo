@@ -488,6 +488,10 @@ pub struct QuadletUnit {
   /// backup a timer starts. A deploy doesn't start it unless named.
   #[serde(default)]
   pub runs_and_exits: bool,
+  /// For `.build` units, every `ImageTag=`, in order. `name` is the first,
+  /// or `localhost/{stem}` when there is none.
+  #[serde(default)]
+  pub tags: Vec<String>,
 }
 
 /// Selected systemd properties, without command lines or environment values.
