@@ -40,6 +40,12 @@ Set up a service account for Core:
 Collection names must be unique across every organization the account can
 see. Core matches collections and items by their decrypted names.
 
+Newer Bitwarden clients give each item its own encryption key, itself
+encrypted with the organization's key. Core reads those items and the ones
+without a key, in the same collection or not. An item whose key doesn't
+decrypt fails every deploy that uses its collection, with `Failed to decrypt
+the key of item <id>`.
+
 Core config:
 
 | Field | Env | |

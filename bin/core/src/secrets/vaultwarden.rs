@@ -3,7 +3,9 @@
 //! Vaultwarden does not implement Bitwarden Secrets Manager, so the only
 //! client path is: log in with a user API key, derive the master key from
 //! the master password, decrypt the user's symmetric key, sync the vault,
-//! decrypt organization keys, and decrypt ciphers client-side.
+//! decrypt organization keys, and decrypt ciphers client-side. A cipher that
+//! has its own key is encrypted with that, and the key with the
+//! organization's.
 //!
 //! Crypto: PBKDF2-SHA256 or Argon2id for the master key, HKDF-Expand for the
 //! stretched key, AES-256-CBC + HMAC-SHA256 for `2.` strings, RSA-OAEP-SHA1
@@ -354,7 +356,7 @@ impl SecretProvider for Vaultwarden {
     let org_key = &org_keys[&target.organization_id];
 
     // Items in the collection, by decrypted name.
-    let mut items = HashMap::<String, &Cipher>::new();
+    let mut items = HashMap::<String, (&Cipher, SymmetricKey)>::new();
     for cipher in &sync.ciphers {
       if !cipher.collection_ids.iter().any(|id| id == &target.id) {
         continue;
@@ -362,11 +364,19 @@ impl SecretProvider for Vaultwarden {
       if cipher.deleted_date.is_some() {
         continue;
       }
+      let key = match &cipher.key {
+        Some(key) => decrypt_symmetric(org_key, key)
+          .and_then(|bytes| SymmetricKey::from_bytes(&bytes))
+          .with_context(|| {
+            format!("Failed to decrypt the key of item {}", cipher.id)
+          })?,
+        None => org_key.clone(),
+      };
       let name =
-        decrypt_string(org_key, &cipher.name).with_context(|| {
+        decrypt_string(&key, &cipher.name).with_context(|| {
           format!("Failed to decrypt item {}", cipher.id)
         })?;
-      items.insert(name, cipher);
+      items.insert(name, (cipher, key));
     }
 
     let mut out = HashMap::new();
@@ -376,7 +386,7 @@ impl SecretProvider for Vaultwarden {
         Some((item, field)) => (item, Some(field)),
         None => (requested.as_str(), None),
       };
-      let Some(cipher) = items.get(item_name) else {
+      let Some((cipher, key)) = items.get(item_name) else {
         missing.push(requested.clone());
         continue;
       };
@@ -385,18 +395,18 @@ impl SecretProvider for Vaultwarden {
           .login
           .as_ref()
           .and_then(|l| l.password.as_ref())
-          .map(|p| decrypt_string(org_key, p))
+          .map(|p| decrypt_string(key, p))
           .transpose()?,
         Some(field) => {
           let mut found = None;
           for f in &cipher.fields {
             let name =
-              decrypt_string(org_key, &f.name).unwrap_or_default();
+              decrypt_string(key, &f.name).unwrap_or_default();
             if name == field {
               found = Some(
                 f.value
                   .as_ref()
-                  .map(|v| decrypt_string(org_key, v))
+                  .map(|v| decrypt_string(key, v))
                   .transpose()?
                   .unwrap_or_default(),
               );
@@ -494,6 +504,10 @@ struct Cipher {
   id: String,
   #[serde(default)]
   collection_ids: Vec<String>,
+  /// The item's own key, encrypted with the organization key. Items made by
+  /// older clients have none and use the organization key directly.
+  #[serde(default)]
+  key: Option<String>,
   #[serde(default)]
   name: String,
   #[serde(default)]
@@ -850,8 +864,11 @@ mod tests {
     }
   }
 
-  /// Serve a vault holding one organization with one collection
-  /// `infra` and one item `DB_PASSWORD` whose password is `s3cret`.
+  /// Serve a vault holding one organization with three collections:
+  /// - `infra`: `DB_PASSWORD`, an item without its own key, whose password
+  ///   is `s3cret`.
+  /// - `mixed`: `PLAIN`, without its own key, and `KEYED`, with one.
+  /// - `corrupt`: `KEYED`, whose key does not decrypt with the org key.
   async fn mock_vault(
     email: &str,
     password: &str,
@@ -897,19 +914,54 @@ mod tests {
       "KdfIterations": 1000,
     })
     .to_string();
+    let item_key = SymmetricKey {
+      enc: [5; 32],
+      mac: [6; 32],
+    };
+    let mut item_key_bytes = item_key.enc.to_vec();
+    item_key_bytes.extend_from_slice(&item_key.mac);
+    let item = |id: &str,
+                collection: &str,
+                name: &str,
+                password: &str,
+                key: &SymmetricKey,
+                wrapped_key: Option<String>| {
+      serde_json::json!({
+        "id": id,
+        "collectionIds": [collection],
+        "key": wrapped_key,
+        "name": encrypt_symmetric(key, name.as_bytes()),
+        "login": { "password": encrypt_symmetric(key, password.as_bytes()) },
+        "fields": [{
+          "name": encrypt_symmetric(key, b"user"),
+          "value": encrypt_symmetric(key, format!("{name}-user").as_bytes()),
+        }],
+      })
+    };
     let sync = serde_json::json!({
       "profile": { "organizations": [
         { "id": "org", "key": format!("4.{}", B64.encode(&org_key_enc)) },
       ]},
       "collections": [
         { "id": "col", "organizationId": "org", "name": encrypt_symmetric(&org_key, b"infra") },
+        { "id": "col-mixed", "organizationId": "org", "name": encrypt_symmetric(&org_key, b"mixed") },
+        { "id": "col-corrupt", "organizationId": "org", "name": encrypt_symmetric(&org_key, b"corrupt") },
       ],
       "ciphers": [{
         "id": "item",
         "collectionIds": ["col"],
         "name": encrypt_symmetric(&org_key, b"DB_PASSWORD"),
         "login": { "password": encrypt_symmetric(&org_key, b"s3cret") },
-      }],
+      },
+      item("plain", "col-mixed", "PLAIN", "plain-pw", &org_key, None),
+      item(
+        "keyed", "col-mixed", "KEYED", "keyed-pw", &item_key,
+        Some(encrypt_symmetric(&org_key, &item_key_bytes)),
+      ),
+      item(
+        "corrupt", "col-corrupt", "KEYED", "keyed-pw", &item_key,
+        Some(encrypt_symmetric(&user_key, &item_key_bytes)),
+      )],
     })
     .to_string();
 
@@ -1017,6 +1069,39 @@ mod tests {
     assert_eq!(res["DB_PASSWORD"], "s3cret");
     assert_eq!(seen.syncs.load(Ordering::SeqCst), 2);
     assert_eq!(seen.bad_headers.load(Ordering::SeqCst), 0);
+  }
+
+  #[tokio::test]
+  async fn item_with_its_own_key_resolves() {
+    let (vw, _) = vaultwarden().await;
+    let names = ["KEYED", "KEYED.user"].map(String::from);
+    let res = vw.resolve("mixed", &names).await.unwrap();
+    assert_eq!(res["KEYED"], "keyed-pw");
+    assert_eq!(res["KEYED.user"], "KEYED-user");
+  }
+
+  #[tokio::test]
+  async fn item_without_its_own_key_resolves() {
+    let (vw, _) = vaultwarden().await;
+    let names = ["DB_PASSWORD"].map(String::from);
+    let res = vw.resolve("infra", &names).await.unwrap();
+    assert_eq!(res["DB_PASSWORD"], "s3cret");
+    // Also beside an item that has one.
+    let names = ["PLAIN", "PLAIN.user"].map(String::from);
+    let res = vw.resolve("mixed", &names).await.unwrap();
+    assert_eq!(res["PLAIN"], "plain-pw");
+    assert_eq!(res["PLAIN.user"], "PLAIN-user");
+  }
+
+  #[tokio::test]
+  async fn item_with_a_corrupt_key_fails_and_is_named() {
+    let (vw, _) = vaultwarden().await;
+    let names = ["KEYED"].map(String::from);
+    let err = vw.resolve("corrupt", &names).await.unwrap_err();
+    assert_eq!(
+      format!("{err:#}"),
+      "Failed to decrypt the key of item corrupt: EncString MAC check failed"
+    );
   }
 
   #[test]
