@@ -335,6 +335,8 @@ async fn write_sync_file_contents_git(
   let file_path = sync_relative_path(&file_path)?;
   let resource_path = sync_relative_path(&resource_path)?;
   let full_path = root.join(&resource_path).join(&file_path);
+  // No pull may change the clone between this check and the write.
+  let lock = git::lock_path(&root).await;
   ensure_inside_root(&root, &full_path)?;
 
   if let Some(parent) = full_path.parent() {
@@ -344,6 +346,7 @@ async fn write_sync_file_contents_git(
       )
     })?;
   }
+  drop(lock);
 
   // Ensure the folder is initialized as git repo.
   // This allows a new file to be committed on a branch that may not exist.
