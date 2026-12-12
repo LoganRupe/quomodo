@@ -19,7 +19,7 @@ pub use crate::{
   commit::{commit_all, commit_file, write_commit_file},
   init::init_folder_as_repo,
   installed::check_installed,
-  pull::pull,
+  pull::{lock_path, pull},
   pull_or_clone::pull_or_clone,
 };
 

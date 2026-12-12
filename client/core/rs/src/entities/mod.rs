@@ -3,7 +3,7 @@ use std::{
   str::FromStr,
 };
 
-use anyhow::Context;
+use anyhow::{Context, anyhow};
 use async_timing_util::unix_timestamp_ms;
 use clap::{Parser, ValueEnum};
 use mogh_error::Serror;
@@ -555,6 +555,10 @@ impl RepoExecutionArgs {
     ))
   }
 
+  /// Core's clone of this repo / branch / commit, always 4 directories
+  /// under `repo_dir`. The fields come from user config, so each is
+  /// encoded into one directory name no other value shares, and `..` and
+  /// a symlink on the way are refused.
   pub fn unique_path(
     &self,
     repo_dir: &Path,
@@ -563,14 +567,107 @@ impl RepoExecutionArgs {
       .repo
       .as_ref()
       .context("resource has no repo attached")?;
-    let res = repo_dir
-      .join(self.provider.replace('/', "-"))
-      .join(repo.replace('/', "-"))
-      .join(self.branch.replace('/', "-"))
-      .join(self.commit.as_deref().unwrap_or("latest"))
-      .components()
-      .collect();
-    Ok(res)
+    // Per protocol and account, so one that can't read a private repo
+    // never shares the clone, or the pull result, of one that can.
+    let access = format!(
+      "{}:{}@{}",
+      if self.https { "https" } else { "http" },
+      urlencoding::encode(
+        self.account.as_deref().unwrap_or_default()
+      ),
+      urlencoding::encode(&self.provider),
+    );
+    // Only what has to be, so a long branch still fits in a file name.
+    let escape = |s: &str| s.replace('%', "%25").replace('/', "%2F");
+    let mut res = repo_dir.to_path_buf();
+    for part in [
+      access,
+      escape(repo),
+      escape(&self.branch),
+      // Not a name a commit can escape to.
+      self
+        .commit
+        .as_deref()
+        .map(escape)
+        .unwrap_or_else(|| String::from("%latest")),
+    ] {
+      if matches!(part.as_str(), "" | "." | "..") {
+        return Err(anyhow!(
+          "{part:?} is not a valid git provider, repo, branch or commit"
+        ));
+      }
+      res.push(part);
+      if res.is_symlink() {
+        return Err(anyhow!("{} is a symlink", res.display()));
+      }
+    }
+    Ok(res.components().collect())
+  }
+}
+
+#[cfg(test)]
+mod unique_path_tests {
+  use super::*;
+
+  fn args(branch: &str, commit: Option<&str>) -> RepoExecutionArgs {
+    RepoExecutionArgs {
+      name: String::from("app"),
+      provider: String::from("git.example.com"),
+      https: true,
+      account: None,
+      repo: Some(String::from("me/infra")),
+      branch: branch.to_string(),
+      commit: commit.map(str::to_string),
+      destination: None,
+      default_folder: DefaultRepoFolder::NotApplicable,
+    }
+  }
+
+  #[test]
+  fn stays_in_repo_dir() {
+    let root = Path::new("/repo-cache");
+    for (branch, commit, expected) in [
+      ("main", None, "main/%latest"),
+      ("main", Some("latest"), "main/latest"),
+      ("main", Some("%latest"), "main/%25latest"),
+      ("main", Some("abc123"), "main/abc123"),
+      ("feature/x", Some("v1/rc"), "feature%2Fx/v1%2Frc"),
+      ("main", Some("/config/keys"), "main/%2Fconfig%2Fkeys"),
+      ("main", Some("../../x"), "main/..%2F..%2Fx"),
+    ] {
+      assert_eq!(
+        args(branch, commit).unique_path(root).unwrap(),
+        root
+          .join("https:@git.example.com/me%2Finfra")
+          .join(expected)
+      );
+    }
+    let mut bot = args("main", None);
+    bot.account = Some(String::from("bot"));
+    assert_eq!(
+      bot.unique_path(root).unwrap(),
+      root.join("https:bot@git.example.com/me%2Finfra/main/%latest")
+    );
+    let mut http = args("main", None);
+    http.https = false;
+    assert_eq!(
+      http.unique_path(root).unwrap(),
+      root.join("http:@git.example.com/me%2Finfra/main/%latest")
+    );
+    assert!(args("main", Some("..")).unique_path(root).is_err());
+    assert!(args("..", None).unique_path(root).is_err());
+  }
+
+  #[test]
+  fn refuses_a_symlink() {
+    let root = std::env::temp_dir()
+      .join(format!("unique-path-{}", std::process::id()));
+    let repo = root.join("https:@git.example.com/me%2Finfra");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::os::unix::fs::symlink("/", repo.join("main")).unwrap();
+    assert!(args("main", None).unique_path(&root).is_err());
+    assert!(args("other", None).unique_path(&root).is_ok());
+    std::fs::remove_dir_all(&root).unwrap();
   }
 }
 

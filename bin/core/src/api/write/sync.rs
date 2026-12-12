@@ -319,9 +319,6 @@ async fn write_sync_file_contents_git(
   } else {
     (&sync).into()
   };
-  let root = repo_args.unique_path(&core_config().repo_directory)?;
-  repo_args.destination = Some(root.display().to_string());
-
   let git_token = if let Some(account) = &repo_args.account {
     git_token(&repo_args.provider, account, |https| repo_args.https = https)
     .await
@@ -332,9 +329,14 @@ async fn write_sync_file_contents_git(
     None
   };
 
+  let root = repo_args.unique_path(&core_config().repo_directory)?;
+  repo_args.destination = Some(root.display().to_string());
+
   let file_path = sync_relative_path(&file_path)?;
   let resource_path = sync_relative_path(&resource_path)?;
   let full_path = root.join(&resource_path).join(&file_path);
+  // No pull may change the clone between this check and the write.
+  let lock = git::lock_path(&root).await;
   ensure_inside_root(&root, &full_path)?;
 
   if let Some(parent) = full_path.parent() {
@@ -344,6 +346,7 @@ async fn write_sync_file_contents_git(
       )
     })?;
   }
+  drop(lock);
 
   // Ensure the folder is initialized as git repo.
   // This allows a new file to be committed on a branch that may not exist.
@@ -388,6 +391,8 @@ async fn write_sync_file_contents_git(
     return Ok(update);
   }
 
+  // No pull may change the clone between this check and the commit.
+  let lock = git::lock_path(&root).await;
   // The pull can bring in new symlinks.
   if let Err(e) = ensure_inside_root(&root, &full_path) {
     update.push_error_log("Write File", format_serror(&e.into()));
@@ -426,6 +431,8 @@ async fn write_sync_file_contents_git(
     &branch,
   )
   .await;
+  // The refresh below pulls.
+  drop(lock);
 
   update.logs.extend(commit_res.logs);
 
@@ -658,9 +665,6 @@ async fn commit_git_sync(
   toml: &str,
   update: &mut Update,
 ) -> anyhow::Result<()> {
-  let root = args.unique_path(&core_config().repo_directory)?;
-  args.destination = Some(root.display().to_string());
-
   let access_token = if let Some(account) = &args.account {
     git_token(&args.provider, account, |https| args.https = https)
       .await
@@ -670,6 +674,9 @@ async fn commit_git_sync(
   } else {
     None
   };
+
+  let root = args.unique_path(&core_config().repo_directory)?;
+  args.destination = Some(root.display().to_string());
 
   let (pull_res, _) = git::pull_or_clone(
     args.clone(),
@@ -682,6 +689,8 @@ async fn commit_git_sync(
     return Ok(());
   }
 
+  // No pull may change the clone between this check and the commit.
+  let _lock = git::lock_path(&root).await;
   // The pull can bring in new symlinks.
   ensure_inside_root(&root, &root.join(resource_path))?;
 

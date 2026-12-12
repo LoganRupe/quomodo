@@ -33,10 +33,9 @@ pub async fn get_repo_stack_contents(
 ) -> anyhow::Result<RemoteStackContents> {
   let clone_args: RepoExecutionArgs =
     repo.map(Into::into).unwrap_or(stack.into());
-  let (repo_path, logs, hash, message) =
-    ensure_remote_repo(clone_args)
-      .await
-      .context("Failed to clone stack repo")?;
+  let (repo_path, logs, _, _) = ensure_remote_repo(clone_args)
+    .await
+    .context("Failed to clone stack repo")?;
 
   // Ensure clone / pull successful,
   // propogate error log -> 'errors' and return.
@@ -50,16 +49,23 @@ pub async fn get_repo_stack_contents(
     });
   }
 
-  let run_directory = repo_path
-    .join(&stack.config.run_directory)
-    .components()
-    .collect::<PathBuf>();
-
+  let _lock = git::lock_path(&repo_path).await;
+  // Another pull may have moved the clone on before the lock was ours.
+  let (hash, message) = git::get_commit_hash_info(&repo_path)
+    .await
+    .map(|latest| (latest.hash, latest.message))
+    .ok()
+    .unzip();
   let quadlet::StackDir {
     files,
     blobs,
     errors,
-  } = match quadlet::read_stack_dir(&run_directory) {
+  } = match quadlet::resolve_run_directory(
+    &repo_path,
+    &stack.config.run_directory,
+  )
+  .and_then(|dir| quadlet::read_stack_dir(&dir))
+  {
     Ok(res) => res,
     Err(e) => {
       return Ok(RemoteStackContents {
