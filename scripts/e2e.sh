@@ -18,6 +18,9 @@
 #      by RunSync, and a RunSync restricted to it deploys no other Stack
 #      in the file; WriteSyncFileContents can't write outside a files on
 #      host sync's directory through .., an absolute path or a symlink
+#  1d. a Stack's run_directory of / reads its repo root; .., .git and a
+#      symlink out of the repo are refused, and a commit that is an
+#      absolute path leaves that directory alone
 #   2. DeployStack installs the quadlet units, systemd starts them, podman runs
 #      them; every pod and standalone container gets its own fixed user
 #      namespace slice, a pod member shares the pod's; every container and pod
@@ -212,6 +215,8 @@ Exec=sleep infinity
 [Install]
 WantedBy=multi-user.target
 UNIT
+# For step 1d: a committed symlink to Core's own key directory.
+ln -s "$WORK/keys" "$WORK/git/work/core-keys"
 GIT="git -C $WORK/git/work -c user.email=e2e@test -c user.name=e2e"
 $GIT init -q -b main && $GIT add -A && $GIT commit -qm "v1"
 git clone -q --bare "$WORK/git/work" "$WORK/git/e2e.git" && git -C "$WORK/git/e2e.git" update-server-info
@@ -469,6 +474,29 @@ elif cmd == "sync-paths":
     reads = [f["path"] for f in info["remote_contents"]].count("ok.toml")
     if reads != 1: raise SystemExit("the loop symlink made Core read ok.toml %d times" % reads)
     print("3 escapes refused, ok.toml written and read once")
+elif cmd == "stack-paths":
+    # A Stack may only read inside its own clone.
+    def info(name, **config):
+        base = {"server_id": SERVER, "git_provider": "$BRIDGE_IP:$GIT_PORT", "git_https": False, "repo": "e2e.git", "branch": "main"}
+        r = api("write", "CreateStack", {"name": name, "config": {**base, **config}})
+        if "error" in r: raise SystemExit("CreateStack %s failed: %s" % (config, r["error"]))
+        i = api("read", "GetStack", {"stack": name})["info"]
+        r = api("write", "DeleteStack", {"id": name})
+        if "error" in r: raise SystemExit("DeleteStack %s failed: %s" % (config, r["error"]))
+        return i
+    files = lambda i: [f["path"] for f in i.get("remote_contents") or []]
+    root = info("e2e-path-root", run_directory="/")
+    if "$STACK/web.container" not in files(root) or root.get("remote_errors"):
+        raise SystemExit("run_directory / did not read the repo root: %s %s" % (files(root)[:20], root.get("remote_errors")))
+    for d in ["..", "../../../..", ".git", "core-keys"]:
+        i = info("e2e-path-out", run_directory=d)
+        if files(i) or not i.get("remote_errors"): raise SystemExit("run_directory %s was read: %s" % (d, files(i)[:20]))
+    victim = "$WORK/commit-outside"
+    os.makedirs(victim, exist_ok=True)
+    i = info("e2e-path-commit", commit=victim)
+    if os.listdir(victim): raise SystemExit("commit %s was cloned into: %s" % (victim, os.listdir(victim)))
+    if files(i): raise SystemExit("a commit that does not exist was read: %s" % files(i)[:20])
+    print("/ read the repo root, 4 run directories and an absolute commit refused")
 elif cmd == "test-alerter":
     u = api("execute", "TestAlerter", {"alerter": "e2e-hook"})
     if "error" in u: raise SystemExit("TestAlerter refused: %s" % u["error"])
@@ -572,6 +600,8 @@ SYNC_RESTRICTED=$($API sync-restricted 2>&1) || fail "$SYNC_RESTRICTED"
 echo "restricted sync: $SYNC_RESTRICTED"
 SYNC_PATHS=$($API sync-paths 2>&1) || fail "$SYNC_PATHS"
 echo "sync paths: $SYNC_PATHS"
+STACK_PATHS=$($API stack-paths 2>&1) || fail "$STACK_PATHS"
+echo "stack paths: $STACK_PATHS"
 echo "webhook got: $(python3 -c "import json; print(', '.join(json.loads(l)['data']['type']+'/'+json.loads(l)['level'] for l in open('$WORK/hook.jsonl') if l.strip()))")"
 
 log "2. deploy"

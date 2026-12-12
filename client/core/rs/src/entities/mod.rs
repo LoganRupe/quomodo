@@ -3,7 +3,7 @@ use std::{
   str::FromStr,
 };
 
-use anyhow::Context;
+use anyhow::{Context, anyhow};
 use async_timing_util::unix_timestamp_ms;
 use clap::{Parser, ValueEnum};
 use mogh_error::Serror;
@@ -555,6 +555,9 @@ impl RepoExecutionArgs {
     ))
   }
 
+  /// Core's clone of this repo / branch / commit, always 4 directories
+  /// under `repo_dir`. The fields come from user config, so a `/` in one
+  /// becomes `-`, and `..` is refused.
   pub fn unique_path(
     &self,
     repo_dir: &Path,
@@ -563,14 +566,59 @@ impl RepoExecutionArgs {
       .repo
       .as_ref()
       .context("resource has no repo attached")?;
-    let res = repo_dir
-      .join(self.provider.replace('/', "-"))
-      .join(repo.replace('/', "-"))
-      .join(self.branch.replace('/', "-"))
-      .join(self.commit.as_deref().unwrap_or("latest"))
-      .components()
-      .collect();
-    Ok(res)
+    let mut res = repo_dir.to_path_buf();
+    for part in [
+      self.provider.as_str(),
+      repo,
+      &self.branch,
+      self.commit.as_deref().unwrap_or("latest"),
+    ] {
+      if matches!(part, "" | "." | "..") {
+        return Err(anyhow!(
+          "{part:?} is not a valid git provider, repo, branch or commit"
+        ));
+      }
+      res.push(part.replace('/', "-"));
+    }
+    Ok(res.components().collect())
+  }
+}
+
+#[cfg(test)]
+mod unique_path_tests {
+  use super::*;
+
+  fn args(branch: &str, commit: Option<&str>) -> RepoExecutionArgs {
+    RepoExecutionArgs {
+      name: String::from("app"),
+      provider: String::from("git.example.com"),
+      https: true,
+      account: None,
+      repo: Some(String::from("me/infra")),
+      branch: branch.to_string(),
+      commit: commit.map(str::to_string),
+      destination: None,
+      default_folder: DefaultRepoFolder::NotApplicable,
+    }
+  }
+
+  #[test]
+  fn stays_in_repo_dir() {
+    let root = Path::new("/repo-cache");
+    for (branch, commit, expected) in [
+      ("main", None, "main/latest"),
+      ("main", Some("abc123"), "main/abc123"),
+      ("feature/x", Some("v1/rc"), "feature-x/v1-rc"),
+      ("main", Some("/config/keys"), "main/-config-keys"),
+      ("main", Some("../../x"), "main/..-..-x"),
+    ] {
+      assert_eq!(
+        args(branch, commit).unique_path(root).unwrap(),
+        root.join("git.example.com/me-infra").join(expected)
+      );
+    }
+    assert!(args("main", Some("..")).unique_path(root).is_err());
+    assert!(args("..", None).unique_path(root).is_err());
   }
 }
 

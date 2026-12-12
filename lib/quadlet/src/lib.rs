@@ -17,7 +17,9 @@ pub mod prepare;
 pub mod read;
 pub mod unit;
 
-pub use read::{Blob, StackDir, read_stack_dir, sha256_file};
+pub use read::{
+  Blob, StackDir, read_stack_dir, resolve_run_directory, sha256_file,
+};
 pub use unit::ParsedUnit;
 
 /// Podman secret names allow `[a-zA-Z0-9_.-]`.

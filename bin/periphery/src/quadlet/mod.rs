@@ -13,7 +13,7 @@ use mogh_resolver::Resolve as _;
 use periphery_client::api::git::{CloneRepo, PullOrCloneRepo};
 pub use quadlet::{
   ParsedUnit, StackDir, contents_hash, parse_units, read_stack_dir,
-  secret_prefix, sha256_hex, unit, units_only,
+  resolve_run_directory, secret_prefix, sha256_hex, unit, units_only,
 };
 
 use crate::{api::Args, config::periphery_config};
@@ -135,10 +135,8 @@ pub async fn pull_or_clone_stack(
 
   logs.extend(res.res.logs);
 
-  let run_directory = root
-    .join(&stack.config.run_directory)
-    .components()
-    .collect::<PathBuf>();
+  let run_directory =
+    resolve_run_directory(&root, &stack.config.run_directory)?;
 
   Ok(PulledStack {
     run_directory,

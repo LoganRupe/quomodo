@@ -5,16 +5,20 @@
 use std::{
   fs::File,
   io::{self, Read as _},
-  path::Path,
+  path::{Component, Path, PathBuf},
 };
 
-use anyhow::Context;
+use anyhow::{Context, anyhow};
 use komodo_client::entities::FileContents;
 use sha2::{Digest, Sha256};
 
 /// Text files up to this size are read, interpolated and shown in the UI.
 /// Anything larger, or not UTF-8, is a blob.
 pub const MAX_TEXT_BYTES: u64 = 1024 * 1024;
+
+/// All of a stack's text files together. They are held in memory and
+/// stored on the Stack, and mongo refuses a document over 16 MiB.
+pub const MAX_TOTAL_TEXT_BYTES: usize = 16 * 1024 * 1024;
 
 /// A file copied into the quadlet directory byte for byte: binary, or text
 /// over `MAX_TEXT_BYTES`. Never interpolated, never shown in the UI.
@@ -36,8 +40,48 @@ pub struct StackDir {
   pub errors: Vec<FileContents>,
 }
 
+/// The directory a stack's `run_directory` names inside its clone at
+/// `repo_root`. A leading `/` means the repo root. `..`, `.git` (its
+/// config can hold the git token) and a symlink out of the repo are
+/// refused. A directory that doesn't exist is left to `read_stack_dir`
+/// to report.
+pub fn resolve_run_directory(
+  repo_root: &Path,
+  run_directory: &str,
+) -> anyhow::Result<PathBuf> {
+  let mut path = repo_root.to_path_buf();
+  for component in Path::new(run_directory).components() {
+    match component {
+      Component::Normal(part) => path.push(part),
+      Component::RootDir | Component::CurDir => {}
+      Component::ParentDir | Component::Prefix(_) => {
+        return Err(anyhow!(
+          "Run directory {run_directory:?} must stay inside the repo"
+        ));
+      }
+    }
+  }
+  if let (Ok(root), Ok(resolved)) =
+    (repo_root.canonicalize(), path.canonicalize())
+  {
+    let inside = resolved.strip_prefix(&root).map_err(|_| {
+      anyhow!(
+        "Run directory {run_directory:?} points outside the repo"
+      )
+    })?;
+    if inside.components().any(|c| c.as_os_str() == ".git") {
+      return Err(anyhow!(
+        "Run directory {run_directory:?} is inside .git"
+      ));
+    }
+  }
+  Ok(path)
+}
+
 /// Read every regular file under the run directory, recursively,
-/// skipping `.git`. Blocking; the agent calls it via `spawn_blocking`.
+/// skipping `.git`. Fails once the text files pass
+/// `MAX_TOTAL_TEXT_BYTES`. Blocking; the agent calls it via
+/// `spawn_blocking`.
 pub fn read_stack_dir(
   run_directory: &Path,
 ) -> anyhow::Result<StackDir> {
@@ -49,6 +93,7 @@ pub fn read_stack_dir(
       )
     })?;
   let mut out = StackDir::default();
+  let mut text_bytes = 0;
   let mut dirs = vec![run_directory.clone()];
   while let Some(dir) = dirs.pop() {
     let entries = match std::fs::read_dir(&dir) {
@@ -79,10 +124,19 @@ pub fn read_stack_dir(
       }
       let rel_path = rel(&run_directory, &path);
       match read_file(&path) {
-        Ok(Read::Text(contents)) => out.files.push(FileContents {
-          path: rel_path,
-          contents,
-        }),
+        Ok(Read::Text(contents)) => {
+          text_bytes += contents.len();
+          if text_bytes > MAX_TOTAL_TEXT_BYTES {
+            return Err(anyhow!(
+              "The text files under the run directory are over {} MiB in total. Point the run directory at the directory holding the stack's unit files.",
+              MAX_TOTAL_TEXT_BYTES / 1024 / 1024
+            ));
+          }
+          out.files.push(FileContents {
+            path: rel_path,
+            contents,
+          })
+        }
         Ok(Read::Blob(sha256)) => out.blobs.push(Blob {
           path: rel_path,
           sha256,
@@ -198,6 +252,67 @@ mod tests {
       read.blobs[1].sha256,
       sha256_file(&dir.join("assets/logo.png")).unwrap()
     );
+    std::fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn run_directory_stays_in_repo() {
+    let dir = test_dir("run-directory");
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(repo.join("stacks/app")).unwrap();
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::create_dir_all(dir.join("outside")).unwrap();
+    let link = |target: &str, name: &str| {
+      std::os::unix::fs::symlink(target, repo.join(name)).unwrap()
+    };
+    link("../outside", "out");
+    link("stacks/app", "in");
+    link(".git", "git-link");
+
+    for (input, expected) in [
+      ("", ""),
+      ("/", ""),
+      (".", ""),
+      ("stacks/app/", "stacks/app"),
+      ("./stacks/app", "stacks/app"),
+      ("/stacks/app", "stacks/app"),
+      ("/etc", "etc"),
+      ("in", "in"),
+      ("missing", "missing"),
+    ] {
+      assert_eq!(
+        resolve_run_directory(&repo, input).unwrap(),
+        repo.join(expected).components().collect::<PathBuf>(),
+        "{input}"
+      );
+    }
+    for input in [
+      "..",
+      "stacks/../..",
+      "/../outside",
+      "out",
+      ".git",
+      "git-link",
+    ] {
+      assert!(
+        resolve_run_directory(&repo, input).is_err(),
+        "{input}"
+      );
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
+  fn caps_total_text() {
+    let dir = test_dir("cap");
+    let text = "a".repeat(MAX_TEXT_BYTES as usize);
+    let files = MAX_TOTAL_TEXT_BYTES / text.len();
+    for i in 0..files {
+      std::fs::write(dir.join(format!("{i}.txt")), &text).unwrap();
+    }
+    assert_eq!(read_stack_dir(&dir).unwrap().files.len(), files);
+    std::fs::write(dir.join("one-more.txt"), "a").unwrap();
+    assert!(read_stack_dir(&dir).is_err());
     std::fs::remove_dir_all(&dir).unwrap();
   }
 }

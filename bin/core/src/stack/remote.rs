@@ -50,16 +50,16 @@ pub async fn get_repo_stack_contents(
     });
   }
 
-  let run_directory = repo_path
-    .join(&stack.config.run_directory)
-    .components()
-    .collect::<PathBuf>();
-
   let quadlet::StackDir {
     files,
     blobs,
     errors,
-  } = match quadlet::read_stack_dir(&run_directory) {
+  } = match quadlet::resolve_run_directory(
+    &repo_path,
+    &stack.config.run_directory,
+  )
+  .and_then(|dir| quadlet::read_stack_dir(&dir))
+  {
     Ok(res) => res,
     Err(e) => {
       return Ok(RemoteStackContents {
