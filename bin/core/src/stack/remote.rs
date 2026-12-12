@@ -33,7 +33,7 @@ pub async fn get_repo_stack_contents(
 ) -> anyhow::Result<RemoteStackContents> {
   let clone_args: RepoExecutionArgs =
     repo.map(Into::into).unwrap_or(stack.into());
-  let (repo_path, logs, hash, message) =
+  let (repo_path, logs, mut hash, mut message) =
     ensure_remote_repo(clone_args)
       .await
       .context("Failed to clone stack repo")?;
@@ -51,6 +51,11 @@ pub async fn get_repo_stack_contents(
   }
 
   let _lock = git::lock_path(&repo_path).await;
+  // Another pull may have moved the clone on before the lock was ours.
+  if let Ok(latest) = git::get_commit_hash_info(&repo_path).await {
+    hash = Some(latest.hash);
+    message = Some(latest.message);
+  }
   let quadlet::StackDir {
     files,
     blobs,

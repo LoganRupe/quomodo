@@ -1,5 +1,5 @@
-use anyhow::Context;
-use database::mungos::mongodb::bson::{doc, to_document};
+use anyhow::{Context, anyhow};
+use database::mungos::mongodb::bson::{doc, to_document, to_vec};
 use komodo_client::{
   api::write::*,
   entities::{
@@ -139,6 +139,9 @@ impl Resolve<WriteArgs> for RefreshStackCache {
   }
 }
 
+/// Mongo refuses a document over 16 MiB. Leaves 1 MiB for the config.
+const MAX_INFO_BYTES: usize = 15 * 1024 * 1024;
+
 /// Pull the stack repo into Core's cache, read the stack directory,
 /// and store the latest files / units / commit on the Stack.
 pub async fn refresh_stack_cache(
@@ -175,6 +178,20 @@ pub async fn refresh_stack_cache(
 
   let info = to_document(&info)
     .context("failed to serialize stack info to bson")?;
+
+  // A deploy stores these a second time, as the deployed files. Fail
+  // here, before it changes the host, if mongo would refuse the result.
+  let latest = to_vec(&doc! {
+    "units": info.get("latest_units").cloned(),
+    "contents": info.get("remote_contents").cloned(),
+    "errors": info.get("remote_errors").cloned(),
+  })
+  .context("failed to serialize stack files to bson")?;
+  if latest.len() * 2 > MAX_INFO_BYTES {
+    return Err(anyhow!(
+      "The stack's files are too large to store. Point the run directory at the directory holding the stack's unit files."
+    ));
+  }
 
   db_client()
     .stacks
