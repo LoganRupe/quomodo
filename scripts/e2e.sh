@@ -215,8 +215,9 @@ Exec=sleep infinity
 [Install]
 WantedBy=multi-user.target
 UNIT
-# For step 1d: a committed symlink to Core's own key directory.
-ln -s "$WORK/keys" "$WORK/git/work/core-keys"
+# For step 1d: a committed symlink to a directory outside Core's clone.
+mkdir -p "$WORK/stack-outside" && echo "untouched" > "$WORK/stack-outside/sentinel"
+ln -s "$WORK/stack-outside" "$WORK/git/work/outside"
 GIT="git -C $WORK/git/work -c user.email=e2e@test -c user.name=e2e"
 $GIT init -q -b main && $GIT add -A && $GIT commit -qm "v1"
 git clone -q --bare "$WORK/git/work" "$WORK/git/e2e.git" && git -C "$WORK/git/e2e.git" update-server-info
@@ -488,13 +489,12 @@ elif cmd == "stack-paths":
     root = info("e2e-path-root", run_directory="/")
     if "$STACK/web.container" not in files(root) or root.get("remote_errors"):
         raise SystemExit("run_directory / did not read the repo root: %s %s" % (files(root)[:20], root.get("remote_errors")))
-    for d in ["..", "../../../..", ".git", "core-keys"]:
+    for d in ["..", "../../../..", ".git", "outside"]:
         i = info("e2e-path-out", run_directory=d)
         if files(i) or not i.get("remote_errors"): raise SystemExit("run_directory %s was read: %s" % (d, files(i)[:20]))
-    victim = "$WORK/commit-outside"
-    os.makedirs(victim, exist_ok=True)
+    victim = "$WORK/stack-outside"
     i = info("e2e-path-commit", commit=victim)
-    if os.listdir(victim): raise SystemExit("commit %s was cloned into: %s" % (victim, os.listdir(victim)))
+    if os.listdir(victim) != ["sentinel"] or open(victim + "/sentinel").read() != "untouched\n": raise SystemExit("commit %s was cloned into: %s" % (victim, os.listdir(victim)))
     if files(i): raise SystemExit("a commit that does not exist was read: %s" % files(i)[:20])
     print("/ read the repo root, 4 run directories and an absolute commit refused")
 elif cmd == "test-alerter":
