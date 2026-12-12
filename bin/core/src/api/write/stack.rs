@@ -185,6 +185,7 @@ pub async fn refresh_stack_cache(
     "units": info.get("latest_units").cloned(),
     "contents": info.get("remote_contents").cloned(),
     "errors": info.get("remote_errors").cloned(),
+    "message": info.get("latest_message").cloned(),
   })
   .context("failed to serialize stack files to bson")?;
   if latest.len() * 2 > MAX_INFO_BYTES {

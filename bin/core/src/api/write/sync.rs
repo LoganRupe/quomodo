@@ -388,6 +388,8 @@ async fn write_sync_file_contents_git(
     return Ok(update);
   }
 
+  // No pull may change the clone between this check and the commit.
+  let lock = git::lock_path(&root).await;
   // The pull can bring in new symlinks.
   if let Err(e) = ensure_inside_root(&root, &full_path) {
     update.push_error_log("Write File", format_serror(&e.into()));
@@ -426,6 +428,8 @@ async fn write_sync_file_contents_git(
     &branch,
   )
   .await;
+  // The refresh below pulls.
+  drop(lock);
 
   update.logs.extend(commit_res.logs);
 
@@ -682,6 +686,8 @@ async fn commit_git_sync(
     return Ok(());
   }
 
+  // No pull may change the clone between this check and the commit.
+  let _lock = git::lock_path(&root).await;
   // The pull can bring in new symlinks.
   ensure_inside_root(&root, &root.join(resource_path))?;
 

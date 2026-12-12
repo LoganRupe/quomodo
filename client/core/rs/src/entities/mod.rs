@@ -567,9 +567,16 @@ impl RepoExecutionArgs {
       .repo
       .as_ref()
       .context("resource has no repo attached")?;
+    // Per account, so one that can't read a private repo never shares
+    // the clone, or the pull result, of one that can.
+    let provider = format!(
+      "{}@{}",
+      self.account.as_deref().unwrap_or_default(),
+      self.provider
+    );
     let mut res = repo_dir.to_path_buf();
     for part in [
-      urlencoding::encode(&self.provider),
+      urlencoding::encode(&provider),
       urlencoding::encode(repo),
       urlencoding::encode(&self.branch),
       // Not a name a commit can encode to.
@@ -624,9 +631,15 @@ mod unique_path_tests {
     ] {
       assert_eq!(
         args(branch, commit).unique_path(root).unwrap(),
-        root.join("git.example.com/me%2Finfra").join(expected)
+        root.join("%40git.example.com/me%2Finfra").join(expected)
       );
     }
+    let mut bot = args("main", None);
+    bot.account = Some(String::from("bot"));
+    assert_eq!(
+      bot.unique_path(root).unwrap(),
+      root.join("bot%40git.example.com/me%2Finfra/main/@latest")
+    );
     assert!(args("main", Some("..")).unique_path(root).is_err());
     assert!(args("..", None).unique_path(root).is_err());
   }
@@ -635,7 +648,7 @@ mod unique_path_tests {
   fn refuses_a_symlink() {
     let root = std::env::temp_dir()
       .join(format!("unique-path-{}", std::process::id()));
-    let repo = root.join("git.example.com/me%2Finfra");
+    let repo = root.join("%40git.example.com/me%2Finfra");
     std::fs::create_dir_all(&repo).unwrap();
     std::os::unix::fs::symlink("/", repo.join("main")).unwrap();
     assert!(args("main", None).unique_path(&root).is_err());
