@@ -578,11 +578,7 @@ impl RepoExecutionArgs {
       urlencoding::encode(&self.provider),
     );
     // Only what has to be, so a long branch still fits in a file name.
-    let escape = |s: &str| {
-      s.replace('%', "%25")
-        .replace('/', "%2F")
-        .replace('@', "%40")
-    };
+    let escape = |s: &str| s.replace('%', "%25").replace('/', "%2F");
     let mut res = repo_dir.to_path_buf();
     for part in [
       access,
@@ -593,7 +589,7 @@ impl RepoExecutionArgs {
         .commit
         .as_deref()
         .map(escape)
-        .unwrap_or_else(|| String::from("@latest")),
+        .unwrap_or_else(|| String::from("%latest")),
     ] {
       if matches!(part.as_str(), "" | "." | "..") {
         return Err(anyhow!(
@@ -631,9 +627,9 @@ mod unique_path_tests {
   fn stays_in_repo_dir() {
     let root = Path::new("/repo-cache");
     for (branch, commit, expected) in [
-      ("main", None, "main/@latest"),
+      ("main", None, "main/%latest"),
       ("main", Some("latest"), "main/latest"),
-      ("main", Some("@latest"), "main/%40latest"),
+      ("main", Some("%latest"), "main/%25latest"),
       ("main", Some("abc123"), "main/abc123"),
       ("feature/x", Some("v1/rc"), "feature%2Fx/v1%2Frc"),
       ("main", Some("/config/keys"), "main/%2Fconfig%2Fkeys"),
@@ -650,13 +646,13 @@ mod unique_path_tests {
     bot.account = Some(String::from("bot"));
     assert_eq!(
       bot.unique_path(root).unwrap(),
-      root.join("https:bot@git.example.com/me%2Finfra/main/@latest")
+      root.join("https:bot@git.example.com/me%2Finfra/main/%latest")
     );
     let mut http = args("main", None);
     http.https = false;
     assert_eq!(
       http.unique_path(root).unwrap(),
-      root.join("http:@git.example.com/me%2Finfra/main/@latest")
+      root.join("http:@git.example.com/me%2Finfra/main/%latest")
     );
     assert!(args("main", Some("..")).unique_path(root).is_err());
     assert!(args("..", None).unique_path(root).is_err());

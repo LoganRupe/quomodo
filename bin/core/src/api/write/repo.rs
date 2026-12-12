@@ -217,10 +217,6 @@ impl Resolve<WriteArgs> for RefreshRepoCache {
     }
 
     let mut clone_args: RepoExecutionArgs = (&repo).into();
-    let repo_path =
-      clone_args.unique_path(&core_config().repo_directory)?;
-    clone_args.destination = Some(repo_path.display().to_string());
-
     let access_token = if let Some(username) = &clone_args.account {
       git_token(&clone_args.provider, username, |https| {
           clone_args.https = https
@@ -232,6 +228,10 @@ impl Resolve<WriteArgs> for RefreshRepoCache {
     } else {
       None
     };
+
+    let repo_path =
+      clone_args.unique_path(&core_config().repo_directory)?;
+    clone_args.destination = Some(repo_path.display().to_string());
 
     let (res, _) = git::pull_or_clone(
       clone_args,
