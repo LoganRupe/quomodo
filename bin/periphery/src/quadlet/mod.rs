@@ -12,8 +12,9 @@ use komodo_client::entities::{
 use mogh_resolver::Resolve as _;
 use periphery_client::api::git::{CloneRepo, PullOrCloneRepo};
 pub use quadlet::{
-  ParsedUnit, StackDir, contents_hash, parse_units, read_stack_dir,
-  resolve_run_directory, secret_prefix, sha256_hex, unit, units_only,
+  ParsedUnit, StackDir, contents_hash, parse_units,
+  read_installed_dir, read_stack_dir, resolve_run_directory,
+  secret_prefix, sha256_hex, unit, units_only,
 };
 
 use crate::{api::Args, config::periphery_config};
@@ -161,6 +162,16 @@ pub async fn read_stack_files(
     .context("Stack directory reader panicked")?
 }
 
+/// Read a stack's installed quadlet directory off the async runtime.
+pub async fn read_installed_files(
+  dir: &Path,
+) -> anyhow::Result<StackDir> {
+  let dir = dir.to_path_buf();
+  tokio::task::spawn_blocking(move || read_installed_dir(&dir))
+    .await
+    .context("Stack directory reader panicked")?
+}
+
 /// The units currently installed for a stack, read from the quadlet dir.
 pub async fn installed_units(
   stack: &str,
@@ -169,7 +180,7 @@ pub async fn installed_units(
   if !dir.is_dir() {
     return Ok(Vec::new());
   }
-  Ok(parse_units(&read_stack_files(&dir).await?.files))
+  Ok(parse_units(&read_installed_files(&dir).await?.files))
 }
 
 /// Fail if a unit of `stack` would generate the same systemd service as a

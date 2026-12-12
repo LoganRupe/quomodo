@@ -5,7 +5,7 @@ A Stack is a directory in git holding podman quadlet files: `.container`,
 config files they mount and any build contexts they use. The Stack resource
 names the repo, branch and `run_directory`. `run_directory` is relative to the
 repo root; leave it empty, or set `/`, for the root itself. It can't leave the
-repo through `..` or a symlink, and its text files can't total more than 16 MiB.
+repo through `..` or a symlink, and its text files can't total more than 7 MiB.
 
 Deploying copies the directory to `/etc/containers/systemd/<stack>/` on the
 Server, runs `systemctl daemon-reload`, and starts or restarts the units

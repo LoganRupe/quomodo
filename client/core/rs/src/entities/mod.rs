@@ -557,7 +557,7 @@ impl RepoExecutionArgs {
 
   /// Core's clone of this repo / branch / commit, always 4 directories
   /// under `repo_dir`. The fields come from user config, so a `/` in one
-  /// becomes `-`, and `..` is refused.
+  /// is replaced, and `..` and a symlink on the way are refused.
   pub fn unique_path(
     &self,
     repo_dir: &Path,
@@ -568,17 +568,22 @@ impl RepoExecutionArgs {
       .context("resource has no repo attached")?;
     let mut res = repo_dir.to_path_buf();
     for part in [
-      self.provider.as_str(),
-      repo,
-      &self.branch,
-      self.commit.as_deref().unwrap_or("latest"),
+      self.provider.replace('/', "-"),
+      repo.replace('/', "-"),
+      self.branch.replace('/', "-"),
+      // Encoded, so the tags `v1/rc` and `v1-rc` don't share a clone.
+      urlencoding::encode(self.commit.as_deref().unwrap_or("latest"))
+        .into_owned(),
     ] {
-      if matches!(part, "" | "." | "..") {
+      if matches!(part.as_str(), "" | "." | "..") {
         return Err(anyhow!(
           "{part:?} is not a valid git provider, repo, branch or commit"
         ));
       }
-      res.push(part.replace('/', "-"));
+      res.push(part);
+      if res.is_symlink() {
+        return Err(anyhow!("{} is a symlink", res.display()));
+      }
     }
     Ok(res.components().collect())
   }
@@ -608,9 +613,9 @@ mod unique_path_tests {
     for (branch, commit, expected) in [
       ("main", None, "main/latest"),
       ("main", Some("abc123"), "main/abc123"),
-      ("feature/x", Some("v1/rc"), "feature-x/v1-rc"),
-      ("main", Some("/config/keys"), "main/-config-keys"),
-      ("main", Some("../../x"), "main/..-..-x"),
+      ("feature/x", Some("v1/rc"), "feature-x/v1%2Frc"),
+      ("main", Some("/config/keys"), "main/%2Fconfig%2Fkeys"),
+      ("main", Some("../../x"), "main/..%2F..%2Fx"),
     ] {
       assert_eq!(
         args(branch, commit).unique_path(root).unwrap(),
@@ -619,6 +624,18 @@ mod unique_path_tests {
     }
     assert!(args("main", Some("..")).unique_path(root).is_err());
     assert!(args("..", None).unique_path(root).is_err());
+  }
+
+  #[test]
+  fn refuses_a_symlink() {
+    let root = std::env::temp_dir()
+      .join(format!("unique-path-{}", std::process::id()));
+    let repo = root.join("git.example.com/me-infra");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::os::unix::fs::symlink("/", repo.join("main")).unwrap();
+    assert!(args("main", None).unique_path(&root).is_err());
+    assert!(args("other", None).unique_path(&root).is_ok());
+    std::fs::remove_dir_all(&root).unwrap();
   }
 }
 

@@ -36,6 +36,8 @@ where
     commit_message: None,
   };
 
+  let _lock = crate::lock_path(&res.path).await;
+
   // Ensure parent folder exists
   if let Some(parent) = res.path.parent()
     && let Err(e) = tokio::fs::create_dir_all(parent)

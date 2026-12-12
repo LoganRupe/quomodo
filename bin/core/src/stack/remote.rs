@@ -50,6 +50,7 @@ pub async fn get_repo_stack_contents(
     });
   }
 
+  let _lock = git::lock_path(&repo_path).await;
   let quadlet::StackDir {
     files,
     blobs,

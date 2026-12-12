@@ -16,9 +16,13 @@ use sha2::{Digest, Sha256};
 /// Anything larger, or not UTF-8, is a blob.
 pub const MAX_TEXT_BYTES: u64 = 1024 * 1024;
 
-/// All of a stack's text files together. They are held in memory and
-/// stored on the Stack, and mongo refuses a document over 16 MiB.
-pub const MAX_TOTAL_TEXT_BYTES: usize = 16 * 1024 * 1024;
+/// All of a stack's text together, with `ENTRY_BYTES` and the path of
+/// every file and directory. Core stores the latest and the deployed
+/// files in one document, and mongo refuses one over 16 MiB.
+pub const MAX_STACK_BYTES: usize = 7 * 1024 * 1024;
+
+/// What a file or directory costs beside its path and contents.
+const ENTRY_BYTES: usize = 64;
 
 /// A file copied into the quadlet directory byte for byte: binary, or text
 /// over `MAX_TEXT_BYTES`. Never interpolated, never shown in the UI.
@@ -79,11 +83,23 @@ pub fn resolve_run_directory(
 }
 
 /// Read every regular file under the run directory, recursively,
-/// skipping `.git`. Fails once the text files pass
-/// `MAX_TOTAL_TEXT_BYTES`. Blocking; the agent calls it via
-/// `spawn_blocking`.
+/// skipping `.git`. Fails past `MAX_STACK_BYTES`. Blocking; the agent
+/// calls it via `spawn_blocking`.
 pub fn read_stack_dir(
   run_directory: &Path,
+) -> anyhow::Result<StackDir> {
+  read_dir(run_directory, MAX_STACK_BYTES)
+}
+
+/// `read_stack_dir` for a stack already installed on the host, with no
+/// limit: one from before the limit can still be stopped and destroyed.
+pub fn read_installed_dir(dir: &Path) -> anyhow::Result<StackDir> {
+  read_dir(dir, usize::MAX)
+}
+
+fn read_dir(
+  run_directory: &Path,
+  max_bytes: usize,
 ) -> anyhow::Result<StackDir> {
   let run_directory =
     run_directory.canonicalize().with_context(|| {
@@ -93,7 +109,17 @@ pub fn read_stack_dir(
       )
     })?;
   let mut out = StackDir::default();
-  let mut text_bytes = 0;
+  let mut bytes = 0;
+  let mut count = |n: usize| {
+    bytes += n;
+    if bytes > max_bytes {
+      return Err(anyhow!(
+        "The run directory holds more than {} MiB of text and file names. Point it at the directory holding the stack's unit files.",
+        max_bytes / 1024 / 1024
+      ));
+    }
+    Ok(())
+  };
   let mut dirs = vec![run_directory.clone()];
   while let Some(dir) = dirs.pop() {
     let entries = match std::fs::read_dir(&dir) {
@@ -115,23 +141,18 @@ pub fn read_stack_dir(
       let Ok(file_type) = entry.file_type() else {
         continue;
       };
+      if !file_type.is_dir() && !file_type.is_file() {
+        continue;
+      }
+      let rel_path = rel(&run_directory, &path);
+      count(ENTRY_BYTES + rel_path.len())?;
       if file_type.is_dir() {
         dirs.push(path);
         continue;
       }
-      if !file_type.is_file() {
-        continue;
-      }
-      let rel_path = rel(&run_directory, &path);
       match read_file(&path) {
         Ok(Read::Text(contents)) => {
-          text_bytes += contents.len();
-          if text_bytes > MAX_TOTAL_TEXT_BYTES {
-            return Err(anyhow!(
-              "The text files under the run directory are over {} MiB in total. Point the run directory at the directory holding the stack's unit files.",
-              MAX_TOTAL_TEXT_BYTES / 1024 / 1024
-            ));
-          }
+          count(contents.len())?;
           out.files.push(FileContents {
             path: rel_path,
             contents,
@@ -303,16 +324,31 @@ mod tests {
   }
 
   #[test]
-  fn caps_total_text() {
+  fn caps_text_and_file_count() {
     let dir = test_dir("cap");
-    let text = "a".repeat(MAX_TEXT_BYTES as usize);
-    let files = MAX_TOTAL_TEXT_BYTES / text.len();
-    for i in 0..files {
-      std::fs::write(dir.join(format!("{i}.txt")), &text).unwrap();
+    for i in 0..6 {
+      std::fs::write(
+        dir.join(format!("{i}.txt")),
+        "a".repeat(MAX_TEXT_BYTES as usize),
+      )
+      .unwrap();
     }
-    assert_eq!(read_stack_dir(&dir).unwrap().files.len(), files);
-    std::fs::write(dir.join("one-more.txt"), "a").unwrap();
+    assert_eq!(read_stack_dir(&dir).unwrap().files.len(), 6);
+    std::fs::write(
+      dir.join("6.txt"),
+      "a".repeat(MAX_TEXT_BYTES as usize),
+    )
+    .unwrap();
     assert!(read_stack_dir(&dir).is_err());
+    assert_eq!(read_installed_dir(&dir).unwrap().files.len(), 7);
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    // Empty files and directories count too.
+    let dir = test_dir("cap-count");
+    std::fs::create_dir(dir.join("empty")).unwrap();
+    std::fs::write(dir.join("file"), "").unwrap();
+    assert!(read_dir(&dir, 2 * ENTRY_BYTES).is_err());
+    assert!(read_dir(&dir, 3 * ENTRY_BYTES).is_ok());
     std::fs::remove_dir_all(&dir).unwrap();
   }
 }

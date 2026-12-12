@@ -29,6 +29,17 @@ fn pull_cache() -> &'static TimeoutCache<PathBuf, PullResult> {
     .get_or_init(|| TimeoutCache::new(Duration::from_secs(60 * 60)))
 }
 
+/// Holds off every pull and clone of `path` until the guard is dropped.
+/// Core reads a clone under this, so a checkout can't swap a directory
+/// for a symlink between the path check and the read.
+pub async fn lock_path(path: &Path) -> impl Send + use<> {
+  pull_cache()
+    .get_lock(path.components().collect())
+    .await
+    .lock_owned()
+    .await
+}
+
 /// This will pull in a way that handles edge cases
 /// from possible state of the repo. For example, the user
 /// can change branch after clone, or even the remote.

@@ -538,7 +538,7 @@ pub async fn write_files(
   })?;
 
   // Remove stale files.
-  let existing = super::read_stack_files(target).await?;
+  let existing = super::read_installed_files(target).await?;
   let mut removed = Vec::new();
   for rel in existing
     .files

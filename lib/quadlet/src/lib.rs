@@ -18,7 +18,8 @@ pub mod read;
 pub mod unit;
 
 pub use read::{
-  Blob, StackDir, read_stack_dir, resolve_run_directory, sha256_file,
+  Blob, StackDir, read_installed_dir, read_stack_dir,
+  resolve_run_directory, sha256_file,
 };
 pub use unit::ParsedUnit;
 
