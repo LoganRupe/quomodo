@@ -52,14 +52,19 @@ function ExportTomlInner({
 }: ExportTomlProps) {
   const useAll = !(targets || listQuery || userGroups);
 
-  const listTargets = useRead(
+  // Disabled without a listQuery, but then it still returns the
+  // ListServers response another component cached.
+  const { data: listed } = useRead(
     `List${listQuery?.type ?? "Server"}s`,
     { query: listQuery?.query, limit: 0 },
     { enabled: !!listQuery },
-  ).data?.map(
-    (resource) =>
-      ({ type: listQuery!.type, id: resource.id }) as Types.ResourceTarget,
   );
+  const listTargets =
+    listQuery &&
+    listed?.map(
+      (resource) =>
+        ({ type: listQuery.type, id: resource.id }) as Types.ResourceTarget,
+    );
 
   const exportTargets = listQuery ? listTargets : targets;
 
