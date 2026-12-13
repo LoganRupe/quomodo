@@ -60,11 +60,13 @@ pub async fn get_repo_stack_contents(
     files,
     blobs,
     errors,
+    // The agent reports these when it deploys.
+    skipped_links: _,
   } = match quadlet::resolve_run_directory(
     &repo_path,
     &stack.config.run_directory,
   )
-  .and_then(|dir| quadlet::read_stack_dir(&dir))
+  .and_then(|dir| quadlet::read_stack_dir(&repo_path, &dir))
   {
     Ok(res) => res,
     Err(e) => {

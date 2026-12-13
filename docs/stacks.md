@@ -12,6 +12,16 @@ Server, runs `systemctl daemon-reload`, and starts or restarts the units
 whose inputs changed. [`example/stack`](../example/stack) is a small working
 stack.
 
+To share a directory between stacks in one repo, commit a symlink to it in the
+run directory. With `run_directory = "app"`, a link `app/smtp-relay` to
+`../smtp-relay` deploys the files in `smtp-relay/` as part of the stack, under
+`smtp-relay/`. A linked unit belongs to that one stack, and unit names must be
+unique on a host, so two stacks on one host can share config files and build
+contexts this way but not the same unit. A symlink that leaves the repo, leads
+into `.git`, has no target or leads back to a directory holding it is skipped,
+and the deploy log names it. If the repo uses a sparse checkout, include the
+link's target in it.
+
 ## Secrets
 
 Plain configuration goes in the files themselves: they are in git, so a

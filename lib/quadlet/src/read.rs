@@ -42,6 +42,8 @@ pub struct StackDir {
   /// Files and directories which could not be read, with the error
   /// as contents.
   pub errors: Vec<FileContents>,
+  /// Symlinks which were not followed, as `path: reason`, sorted.
+  pub skipped_links: Vec<String>,
 }
 
 /// The directory a stack's `run_directory` names inside its clone at
@@ -83,22 +85,65 @@ pub fn resolve_run_directory(
 }
 
 /// Read every regular file under the run directory, recursively,
-/// skipping `.git`. Fails past `MAX_STACK_BYTES`. Blocking; the agent
-/// calls it via `spawn_blocking`.
+/// skipping `.git`. A symlink is followed while its target is inside
+/// `repo_root`, and its files take the link's path. Fails past
+/// `MAX_STACK_BYTES`. Blocking; the agent calls it via `spawn_blocking`.
 pub fn read_stack_dir(
+  repo_root: &Path,
   run_directory: &Path,
 ) -> anyhow::Result<StackDir> {
-  read_dir(run_directory, MAX_STACK_BYTES)
+  let repo_root = repo_root.canonicalize().with_context(|| {
+    format!("Repo does not exist: {}", repo_root.display())
+  })?;
+  read_dir(run_directory, Some(&repo_root), MAX_STACK_BYTES)
 }
 
 /// `read_stack_dir` for a stack already installed on the host, with no
 /// limit: one from before the limit can still be stopped and destroyed.
+/// Follows no symlinks: a deploy only writes regular files.
 pub fn read_installed_dir(dir: &Path) -> anyhow::Result<StackDir> {
-  read_dir(dir, usize::MAX)
+  read_dir(dir, None, usize::MAX)
 }
 
+/// Where the symlink at `link` leads, or why it is not followed.
+/// `run_directory` and `repo_root` are canonical, and `link` is under
+/// `run_directory`.
+fn resolve_link(
+  repo_root: &Path,
+  run_directory: &Path,
+  link: &Path,
+) -> Result<std::fs::FileType, String> {
+  let target = link
+    .canonicalize()
+    .map_err(|e| format!("cannot resolve its target: {e}"))?;
+  let inside = target
+    .strip_prefix(repo_root)
+    .map_err(|_| "points outside the repo".to_string())?;
+  if inside.components().any(|c| c.as_os_str() == ".git") {
+    return Err("points inside .git".to_string());
+  }
+  let file_type = std::fs::metadata(&target)
+    .map_err(|e| format!("cannot read its target: {e}"))?
+    .file_type();
+  // A target holding a directory we came through leads back here. The
+  // path may itself go through links, so compare where each one leads.
+  let loops = file_type.is_dir()
+    && link
+      .ancestors()
+      .skip(1)
+      .take_while(|dir| dir.starts_with(run_directory))
+      .filter_map(|dir| dir.canonicalize().ok())
+      .any(|dir| dir.starts_with(&target));
+  if loops {
+    return Err("points at a directory holding it".to_string());
+  }
+  Ok(file_type)
+}
+
+/// Follows symlinks inside `repo_root`, or none without it.
 fn read_dir(
   run_directory: &Path,
+  repo_root: Option<&Path>,
   max_bytes: usize,
 ) -> anyhow::Result<StackDir> {
   let run_directory =
@@ -137,10 +182,23 @@ fn read_dir(
       if entry.file_name() == ".git" {
         continue;
       }
-      // Does not follow symlinks, so a link out of the repo is skipped.
-      let Ok(file_type) = entry.file_type() else {
+      let Ok(mut file_type) = entry.file_type() else {
         continue;
       };
+      if file_type.is_symlink()
+        && let Some(repo_root) = repo_root
+      {
+        match resolve_link(repo_root, &run_directory, &path) {
+          Ok(target) => file_type = target,
+          Err(reason) => {
+            let skipped =
+              format!("{}: {reason}", rel(&run_directory, &path));
+            count(ENTRY_BYTES + skipped.len())?;
+            out.skipped_links.push(skipped);
+            continue;
+          }
+        }
+      }
       if !file_type.is_dir() && !file_type.is_file() {
         continue;
       }
@@ -172,6 +230,7 @@ fn read_dir(
   out.files.sort_by(|a, b| a.path.cmp(&b.path));
   out.blobs.sort_by(|a, b| a.path.cmp(&b.path));
   out.errors.sort_by(|a, b| a.path.cmp(&b.path));
+  out.skipped_links.sort();
   Ok(out)
 }
 
@@ -247,7 +306,7 @@ mod tests {
     .unwrap();
     std::fs::write(dir.join(".git/HEAD"), "ref").unwrap();
 
-    let read = read_stack_dir(&dir).unwrap();
+    let read = read_stack_dir(&dir, &dir).unwrap();
     assert_eq!(
       read
         .files
@@ -324,6 +383,92 @@ mod tests {
   }
 
   #[test]
+  fn follows_links_inside_the_repo() {
+    let dir = test_dir("links");
+    let repo = dir.join("repo");
+    for d in
+      ["repo/app/sub", "repo/relay/conf", "repo/.git", "outside"]
+    {
+      std::fs::create_dir_all(dir.join(d)).unwrap();
+    }
+    for (path, contents) in [
+      ("repo/app/app.container", "app"),
+      ("repo/relay/relay.container", "relay"),
+      ("repo/relay/conf/main.cf", "cf"),
+      ("repo/.git/config", "token"),
+      ("outside/secret", "secret"),
+    ] {
+      std::fs::write(dir.join(path), contents).unwrap();
+    }
+    std::fs::write(repo.join("relay/logo.png"), [0x89, 0xff])
+      .unwrap();
+    for (target, link) in [
+      ("../relay", "app/relay"),
+      ("../relay/conf/main.cf", "app/main.cf"),
+      // Two hops: the second one leaves the repo.
+      ("../../outside", "relay/out"),
+      ("../../outside/secret", "app/secret"),
+      ("../.git", "app/git"),
+      ("../.git/config", "app/git-config"),
+      ("../not-checked-out", "app/dangling"),
+      (".", "app/self"),
+      ("self-link", "app/self-link"),
+      ("..", "app/sub/up"),
+      ("../..", "app/sub/root"),
+      // relay -> app -> relay
+      ("../app", "relay/back"),
+    ] {
+      std::os::unix::fs::symlink(target, repo.join(link)).unwrap();
+    }
+
+    let app = repo.join("app");
+    let read = read_stack_dir(&repo, &app).unwrap();
+    let files = read
+      .files
+      .iter()
+      .map(|f| (f.path.as_str(), f.contents.as_str()))
+      .collect::<Vec<_>>();
+    assert_eq!(
+      files,
+      vec![
+        ("app.container", "app"),
+        ("main.cf", "cf"),
+        ("relay/conf/main.cf", "cf"),
+        ("relay/relay.container", "relay"),
+      ]
+    );
+    assert_eq!(read.blobs.len(), 1);
+    assert_eq!(read.blobs[0].path, "relay/logo.png");
+    assert!(read.errors.is_empty());
+    let skipped = read
+      .skipped_links
+      .iter()
+      .map(|s| s.split(": ").next().unwrap())
+      .collect::<Vec<_>>();
+    assert_eq!(
+      skipped,
+      vec![
+        "dangling",
+        "git-config",
+        "git",
+        "relay/back",
+        "relay/out",
+        "secret",
+        "self-link",
+        "self",
+        "sub/root",
+        "sub/up",
+      ]
+    );
+
+    // An installed stack's directory follows none.
+    let installed = read_installed_dir(&app).unwrap();
+    assert_eq!(installed.files.len(), 1);
+    assert!(installed.blobs.is_empty());
+    std::fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[test]
   fn caps_text_and_file_count() {
     let dir = test_dir("cap");
     for i in 0..6 {
@@ -333,13 +478,13 @@ mod tests {
       )
       .unwrap();
     }
-    assert_eq!(read_stack_dir(&dir).unwrap().files.len(), 6);
+    assert_eq!(read_stack_dir(&dir, &dir).unwrap().files.len(), 6);
     std::fs::write(
       dir.join("6.txt"),
       "a".repeat(MAX_TEXT_BYTES as usize),
     )
     .unwrap();
-    assert!(read_stack_dir(&dir).is_err());
+    assert!(read_stack_dir(&dir, &dir).is_err());
     assert_eq!(read_installed_dir(&dir).unwrap().files.len(), 7);
     std::fs::remove_dir_all(&dir).unwrap();
 
@@ -347,8 +492,8 @@ mod tests {
     let dir = test_dir("cap-count");
     std::fs::create_dir(dir.join("empty")).unwrap();
     std::fs::write(dir.join("file"), "").unwrap();
-    assert!(read_dir(&dir, 2 * ENTRY_BYTES).is_err());
-    assert!(read_dir(&dir, 3 * ENTRY_BYTES).is_ok());
+    assert!(read_dir(&dir, None, 2 * ENTRY_BYTES).is_err());
+    assert!(read_dir(&dir, None, 3 * ENTRY_BYTES).is_ok());
     std::fs::remove_dir_all(&dir).unwrap();
   }
 }

@@ -140,6 +140,7 @@ pub async fn pull_or_clone_stack(
     resolve_run_directory(&root, &stack.config.run_directory)?;
 
   Ok(PulledStack {
+    repo_root: root,
     run_directory,
     commit_hash: res.res.commit_hash,
     commit_message: res.res.commit_message,
@@ -147,6 +148,7 @@ pub async fn pull_or_clone_stack(
 }
 
 pub struct PulledStack {
+  pub repo_root: PathBuf,
   pub run_directory: PathBuf,
   pub commit_hash: Option<String>,
   pub commit_message: Option<String>,
@@ -154,12 +156,15 @@ pub struct PulledStack {
 
 /// Read the run directory off the async runtime. See `quadlet::read`.
 pub async fn read_stack_files(
-  run_directory: &Path,
+  pulled: &PulledStack,
 ) -> anyhow::Result<StackDir> {
-  let run_directory = run_directory.to_path_buf();
-  tokio::task::spawn_blocking(move || read_stack_dir(&run_directory))
-    .await
-    .context("Stack directory reader panicked")?
+  let repo_root = pulled.repo_root.clone();
+  let run_directory = pulled.run_directory.clone();
+  tokio::task::spawn_blocking(move || {
+    read_stack_dir(&repo_root, &run_directory)
+  })
+  .await
+  .context("Stack directory reader panicked")?
 }
 
 /// Read a stack's installed quadlet directory off the async runtime.
