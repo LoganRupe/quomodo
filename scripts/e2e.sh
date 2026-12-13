@@ -48,6 +48,9 @@
 #      names it or StartStack (the unit's Run) names it; PruneImages keeps its image and
 #      a stopped unit's, neither having a container, and removes an image
 #      nothing uses, under both its names
+#  9d. a symlink to another folder of the repo deploys that folder's unit,
+#      text and binary files; one out of the repo is skipped and the deploy
+#      names it
 #  10. DestroyStack removes units and the directory
 #  11. a second agent running as the lingering user alice reports the same
 #      host as the root agent, keeps that host and its user on Core while
@@ -912,6 +915,38 @@ hexec podman image exists docker.io/library/alpine:3.20 || fail "prune removed a
 hexec podman image exists localhost/e2e-spare:1 && fail "prune kept an image nothing uses"
 hexec podman image exists localhost/e2e-spare:2 && fail "prune kept the second name of an unused image"
 echo "deployed the one-shot; kept busybox and localhost/e2e-app, removed e2e-spare under both names"
+
+log "9d. a symlink inside the repo is followed, one out of it is skipped"
+LINKS="env E2E_STACK=e2e-links E2E_RUN_DIR=links $API"
+mkdir -p "$WORK/git/work/shared/conf" "$WORK/git/work/links"
+cat > "$WORK/git/work/shared/linked.container" <<UNIT
+[Container]
+Image=docker.io/library/alpine:3.20
+ContainerName=e2e-linked
+Volume=./conf/main.cf:/main.cf:ro
+Exec=sleep infinity
+UNIT
+echo "shared v1" > "$WORK/git/work/shared/conf/main.cf"
+head -c 4096 /dev/urandom > "$WORK/git/work/shared/conf/blob.bin"
+ln -s ../shared "$WORK/git/work/links/relay"
+ln -s "$WORK/stack-outside" "$WORK/git/work/links/escape"
+publish "links"
+$LINKS create-stack >/dev/null
+LINKS_OUT=$($LINKS deploy-stage "Skipped Symlinks") || { echo "$LINKS_OUT" | tail -20; fail "a stack with a linked folder did not deploy"; }
+echo "$LINKS_OUT" | grep -q "^escape: " || { echo "$LINKS_OUT"; fail "the deploy does not name the link out of the repo"; }
+echo "$LINKS_OUT" | grep -q "^relay: " && { echo "$LINKS_OUT"; fail "the link inside the repo was skipped"; }
+LINKS_DIR=/etc/containers/systemd/e2e-links
+hexec test ! -e $LINKS_DIR/escape || fail "the link out of the repo was installed"
+hexec test ! -L $LINKS_DIR/relay || fail "relay was installed as a symlink, not a directory"
+[ "$(hexec sha256sum $LINKS_DIR/relay/conf/blob.bin | cut -d' ' -f1)" = "$(sha256sum "$WORK/git/work/shared/conf/blob.bin" | cut -d' ' -f1)" ] || fail "the linked binary differs"
+hexec podman exec e2e-linked cat /main.cf | grep -q "shared v1" || fail "the linked unit does not see its config"
+echo "shared v2" > "$WORK/git/work/shared/conf/main.cf"
+publish "shared v2"
+$LINKS DeployStackIfChanged
+hexec podman exec e2e-linked cat /main.cf | grep -q "shared v2" || fail "a change behind the link was not deployed"
+$LINKS DestroyStack >/dev/null
+hexec test ! -e $LINKS_DIR || fail "the linked stack's directory is still present"
+echo "unit, text and binary deployed through the link; escape skipped"
 
 log "10. destroy"
 $API DestroyStack
