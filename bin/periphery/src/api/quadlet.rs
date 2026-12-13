@@ -85,7 +85,7 @@ impl Resolve<crate::api::Args> for DeployStack {
     }
 
     // 2. Read + prepare
-    let read = match read_stack_files(&pulled.run_directory).await {
+    let read = match read_stack_files(&pulled).await {
       Ok(r) => r,
       Err(e) => {
         res.logs.push(Log::error(
@@ -95,6 +95,15 @@ impl Resolve<crate::api::Args> for DeployStack {
         return Ok(res);
       }
     };
+    if !read.skipped_links.is_empty() {
+      res.logs.push(Log::simple(
+        "Skipped Symlinks",
+        format!(
+          "WARNING: these symlinks were not followed, so their files are not deployed:\n{}",
+          read.skipped_links.join("\n")
+        ),
+      ));
+    }
     res.file_contents = read.files.clone();
     res.remote_errors = read.errors;
     if !res.remote_errors.is_empty() {
@@ -392,9 +401,7 @@ impl Resolve<crate::api::Args> for PullStack {
         return Ok(res);
       }
     };
-    let units = parse_units(
-      &read_stack_files(&pulled.run_directory).await?.files,
-    );
+    let units = parse_units(&read_stack_files(&pulled).await?.files);
     let selected = select_units(&units, &services)?;
     if !stack.config.registry_provider.is_empty()
       && !stack.config.registry_account.is_empty()
