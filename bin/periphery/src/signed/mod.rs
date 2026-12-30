@@ -278,8 +278,9 @@ impl Signed {
   }
 
   /// Fetch and check the newest tag for the Stack, and the files of its
-  /// commit. `None` if there is no tag at all. Only the newest counts: falling back to an older one
-  /// would hide that something is wrong with it.
+  /// commit. `None` if there is no tag at all. Only the newest counts:
+  /// falling back to an older one would hide that something is wrong with
+  /// it.
   async fn newest(
     &self,
     policy: &Policy,
