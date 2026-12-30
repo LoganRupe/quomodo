@@ -192,7 +192,7 @@ pub fn verify<'a>(
         security_key_message(reader, application, &signed)?;
       let mut numbers = Reader(value);
       let mut fixed = [0; 64];
-      for half in fixed.chunks_exact_mut(32) {
+      for half in fixed.as_chunks_mut::<32>().0 {
         let number = numbers.string()?;
         let number = number.strip_prefix(&[0]).unwrap_or(number);
         let start =

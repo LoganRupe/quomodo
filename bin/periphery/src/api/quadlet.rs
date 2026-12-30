@@ -22,6 +22,7 @@ use crate::{
     pull_or_clone_stack, read_stack_files, secret_prefix,
     select_units, stack_quadlet_dir, state, units_only,
   },
+  signed::CoreRead,
   systemd,
 };
 
@@ -49,6 +50,7 @@ impl Resolve<crate::api::Args> for DeployStack {
       mut replacers,
       services,
       no_cache,
+      signed_commit,
     } = self;
 
     let mut res = DeployStackResponse::default();
@@ -64,6 +66,7 @@ impl Resolve<crate::api::Args> for DeployStack {
       &stack,
       repo.as_ref(),
       git_token,
+      CoreRead::Commit(signed_commit.as_deref()),
       &mut res.logs,
       args,
     )
@@ -388,6 +391,7 @@ impl Resolve<crate::api::Args> for PullStack {
       &stack,
       repo.as_ref(),
       git_token,
+      CoreRead::Nothing,
       &mut res.logs,
       args,
     )

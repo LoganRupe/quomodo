@@ -23,6 +23,20 @@ pub use crate::{
   pull_or_clone::pull_or_clone,
 };
 
+/// Overrides every `.gitattributes` in the repo at `root`, so a checkout
+/// writes the bytes that were committed: no line ending, `$Id$` or encoding
+/// changes and no filters. Core and the agent both read a signed commit this
+/// way, and `quomodo-sign` shows those bytes.
+pub async fn ignore_attributes(root: &Path) -> std::io::Result<()> {
+  let info = root.join(".git/info");
+  tokio::fs::create_dir_all(&info).await?;
+  tokio::fs::write(
+    info.join("attributes"),
+    "* -text -eol -ident -filter -working-tree-encoding\n",
+  )
+  .await
+}
+
 pub async fn get_commit_hash_info(
   repo_dir: &Path,
 ) -> anyhow::Result<LatestCommit> {

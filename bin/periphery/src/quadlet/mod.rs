@@ -17,7 +17,7 @@ pub use quadlet::{
   resolve_run_directory, secret_prefix, sha256_hex, unit, units_only,
 };
 
-use crate::{api::Args, config::periphery_config};
+use crate::{api::Args, config::periphery_config, signed::CoreRead};
 
 pub mod deploy;
 pub mod idmap;
@@ -53,13 +53,16 @@ pub async fn pull_or_clone_stack(
   stack: &Stack,
   repo: Option<&Repo>,
   git_token: Option<String>,
+  core_read: CoreRead<'_>,
   logs: &mut Vec<Log>,
   req_args: &Args,
 ) -> anyhow::Result<Option<PulledStack>> {
   if crate::signed::enabled() {
     return Ok(
-      crate::signed::checkout_stack(stack, repo, git_token, logs)
-        .await,
+      crate::signed::checkout_stack(
+        stack, repo, git_token, core_read, logs,
+      )
+      .await,
     );
   }
 

@@ -172,10 +172,14 @@ pub async fn checkout_stack(
   stack: &Stack,
   repo: Option<&Repo>,
   git_token: Option<String>,
+  core_read: CoreRead<'_>,
   logs: &mut Vec<Log>,
 ) -> Option<PulledStack> {
   let signed = Signed::configured()?;
-  match signed.checkout_stack(stack, repo, git_token, logs).await {
+  match signed
+    .checkout_stack(stack, repo, git_token, core_read, logs)
+    .await
+  {
     Ok(pulled) => pulled,
     Err(e) => {
       logs.push(Log::error(
@@ -187,12 +191,22 @@ pub async fn checkout_stack(
   }
 }
 
+/// What Core read, to resolve the secrets a request brings.
+#[derive(Clone, Copy)]
+pub enum CoreRead<'a> {
+  /// The files of this commit. `None` if Core didn't ask which is signed.
+  Commit(Option<&'a str>),
+  /// The request brings none.
+  Nothing,
+}
+
 impl Signed {
   async fn checkout_stack(
     &self,
     stack: &Stack,
     repo: Option<&Repo>,
     git_token: Option<String>,
+    core_read: CoreRead<'_>,
     logs: &mut Vec<Log>,
   ) -> anyhow::Result<Option<PulledStack>> {
     // Held until the deploy ends: one that started on an older tag must
@@ -221,6 +235,15 @@ impl Signed {
       ));
       return Ok(None);
     };
+    // The secrets would be those of other files.
+    if let CoreRead::Commit(read) = core_read
+      && read != Some(commit.as_str())
+    {
+      return Err(anyhow!(
+        "{tag} signs commit {commit}, and Core read {}. Deploy again",
+        read.unwrap_or("the latest files")
+      ));
+    }
     repo
       .local(&[
         "checkout",
@@ -461,8 +484,12 @@ impl Resolve<crate::api::Args> for GetSignedCommit {
     let token = git_token_for(&stack, repo, git_token)?;
     let stack = policy.stack(&stack, repo)?;
     let approved = signed.newest(&policy, stack, token).await?;
+    let (commit, tag) = approved
+      .map(|approved| (approved.commit, approved.tag))
+      .unzip();
     Ok(SignedCommit {
-      commit: approved.map(|approved| approved.commit),
+      commit,
+      tag,
       sign: sign_target(&policy, stack),
     })
   }

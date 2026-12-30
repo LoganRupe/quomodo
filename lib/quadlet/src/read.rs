@@ -264,6 +264,12 @@ fn read_dir(
       if entry.file_name() == ".git" {
         continue;
       }
+      // It would be installed under another name than was signed.
+      if matches!(links, Links::Committed(_))
+        && entry.file_name().to_str().is_none()
+      {
+        return Err(anyhow!("{path:?}: the name is not valid UTF-8"));
+      }
       let Ok(mut file_type) = entry.file_type() else {
         continue;
       };
@@ -470,6 +476,21 @@ mod tests {
         "{input}"
       );
     }
+    std::fs::remove_dir_all(&dir).unwrap();
+  }
+
+  // macOS takes no such name.
+  #[cfg(target_os = "linux")]
+  #[test]
+  fn signed_names_are_installed_as_they_are() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = test_dir("names");
+    let name = std::ffi::OsStr::from_bytes(b"web\xff.container");
+    std::fs::write(dir.join(name), "[Container]\n").unwrap();
+    assert_eq!(read_stack_dir(&dir, &dir).unwrap().files.len(), 1);
+    let e = read_signed_dir(&dir, &dir).unwrap_err().to_string();
+    assert!(e.contains("not valid UTF-8"), "{e}");
     std::fs::remove_dir_all(&dir).unwrap();
   }
 

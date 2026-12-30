@@ -13,12 +13,6 @@ use tokio::process::Command;
 /// A stalled server gives up sooner, through `http.lowSpeedTime`.
 const TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
-/// Overrides every `.gitattributes` in the repo, so a checkout writes the
-/// bytes that were signed: no line ending, `$Id$` or encoding changes and
-/// no filters.
-const RAW_ATTRIBUTES: &str =
-  "* -text -eol -ident -filter -working-tree-encoding\n";
-
 /// A new repo in a directory of its own.
 pub struct Repo {
   pub root: PathBuf,
@@ -30,9 +24,7 @@ impl Repo {
     let repo = Repo { root };
     // An empty template: no hooks, no config, nothing in .git/info.
     repo.local(&["init", "-q", "--template="]).await?;
-    let info = repo.root.join(".git/info");
-    tokio::fs::create_dir_all(&info).await?;
-    tokio::fs::write(info.join("attributes"), RAW_ATTRIBUTES).await?;
+    ::git::ignore_attributes(&repo.root).await?;
     Ok(repo)
   }
 

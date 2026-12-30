@@ -749,11 +749,18 @@ impl Host {
   async fn deploy(
     &self,
   ) -> anyhow::Result<Option<(PulledStack, Vec<Log>)>> {
+    self.deploy_what(CoreRead::Nothing).await
+  }
+
+  async fn deploy_what(
+    &self,
+    core_read: CoreRead<'_>,
+  ) -> anyhow::Result<Option<(PulledStack, Vec<Log>)>> {
     self.git(&["update-server-info"]);
     let mut logs = Vec::new();
     let pulled = self
       .signed
-      .checkout_stack(&self.stack(), None, None, &mut logs)
+      .checkout_stack(&self.stack(), None, None, core_read, &mut logs)
       .await?;
     if pulled.is_none() {
       assert_eq!(logs.len(), 1);
@@ -956,6 +963,25 @@ async fn refuses_bad_tags() {
 }
 
 #[tokio::test]
+async fn deploys_only_what_core_read() {
+  let host = Host::new("core-read");
+  let v1 = host.git(&["rev-parse", "HEAD"]);
+  host.sign("20260101T000000Z", &v1);
+  let v2 = host.commit("v2");
+  host.sign("20260102T000000Z", &v2);
+  // A signature came in since Core asked, or Core never did.
+  for (read, says) in
+    [(Some(v1.as_str()), v1.as_str()), (None, "the latest files")]
+  {
+    let e = error(host.deploy_what(CoreRead::Commit(read)).await);
+    assert!(e.contains(&format!("Core read {says}")), "{e}");
+  }
+  assert!(!host.signed.record_path("app").exists());
+  let read = CoreRead::Commit(Some(&v2));
+  assert!(host.deploy_what(read).await.unwrap().is_some());
+}
+
+#[tokio::test]
 async fn checks_out_the_signed_bytes() {
   let host = Host::new("exact");
   host.write("stacks/app/web.container", "a\n$Id$\n");
@@ -1124,6 +1150,10 @@ async fn deploys_what_quomodo_sign_signs() {
   for bad in ["app", "web-01/..", "web-01/app/x", "web-01/app=../x"] {
     assert!(laptop.sign(&[bad]).is_err(), "{bad}");
   }
+  let e = laptop
+    .sign(&["web-01/app=stacks/app", "web-01/app=stacks/db"])
+    .unwrap_err();
+  assert!(e.contains("named twice"), "{e}");
   assert!(host.deploy().await.unwrap().is_none());
 
   let out = laptop.sign(&["web-01/app=/stacks/app/"]).unwrap();
@@ -1160,6 +1190,137 @@ async fn deploys_what_quomodo_sign_signs() {
     .sign(&["web-01/app", "--commit", "origin/next"])
     .unwrap();
   assert_eq!(host.deployed().await, "v4");
+  let out = laptop
+    .sign(&["web-01/app", "--commit", "origin/next~1"])
+    .unwrap();
+  assert!(out.contains("+v3"), "{out}");
+  // Nor one the remote no longer has. The clone still does.
+  host.git(&["checkout", "-q", "main"]);
+  host.git(&["branch", "-qD", "next"]);
+  for name in ["origin/next", "refs/remotes/origin/next"] {
+    let e =
+      laptop.sign(&["web-01/app", "--commit", name]).unwrap_err();
+    assert!(e.contains("refs/heads/next"), "{e}");
+  }
+}
+
+#[tokio::test]
+async fn quomodo_sign_remembers_what_the_remote_forgets() {
+  let host = Host::new("forgets");
+  let laptop = Laptop::new(&host);
+  laptop.sign(&["web-01/app=stacks/app"]).unwrap();
+  host.commit("v2\n");
+  laptop.sign(&[]).unwrap();
+  assert_eq!(host.deployed().await, "v2\n");
+
+  // The git server takes the newest tag away, to have the next diff start
+  // from v1, and v2 with it.
+  let tags = host.git(&["tag"]);
+  let newest = tags.lines().last().unwrap();
+  host.git(&["tag", "-d", newest]);
+  host.commit("v3\n");
+  let out = laptop.sign(&["web-01/app"]).unwrap();
+  let gone = format!("origin no longer has {newest}");
+  assert!(out.contains(&gone), "{out}");
+  assert!(out.contains("-v2"), "{out}");
+  assert!(out.contains("+v3"), "{out}");
+  // The new tag is dated after the one that is gone.
+  assert_eq!(host.deployed().await, "v3\n");
+  let out = laptop.sign(&[]).unwrap();
+  assert!(!out.contains("no longer has"), "{out}");
+
+  // The same with every tag gone, until told to forget the Stack.
+  for tag in host.git(&["tag"]).lines() {
+    host.git(&["tag", "-d", tag]);
+  }
+  let out = laptop.sign(&[]).unwrap();
+  assert!(out.contains("no longer has"), "{out}");
+  let forget = out
+    .lines()
+    .find(|line| line.contains("update-ref -d"))
+    .unwrap();
+  let status = Command::new("sh")
+    .args(["-c", forget])
+    .current_dir(&laptop.dir)
+    .status()
+    .unwrap();
+  assert!(status.success());
+  let out = laptop.sign(&[]).unwrap();
+  assert!(!out.contains("no longer has"), "{out}");
+}
+
+/// The keys whose signatures count, besides the one that signs.
+fn know(laptop: &Laptop, lines: &str) {
+  let config = laptop.dir.join("config/quomodo");
+  std::fs::create_dir_all(&config).unwrap();
+  std::fs::write(config.join("signers"), lines).unwrap();
+}
+
+#[tokio::test]
+async fn quomodo_sign_remembers_what_a_forgotten_key_signed() {
+  let host = Host::new("forgotten-key");
+  let laptop = Laptop::new(&host);
+  laptop.keygen("other");
+  let both =
+    [laptop.public("key"), laptop.public("other")].join("\n");
+  know(&laptop, &both);
+  laptop.sign(&["web-01/app=stacks/app"]).unwrap();
+  host.commit("v2\n");
+  laptop.sign_with("other", &["web-01/app"]).unwrap();
+
+  // v2's tag goes, its key is not known now, and v1 comes back.
+  let tags = host.git(&["tag"]);
+  let v2 = tags.lines().last().unwrap();
+  host.git(&["tag", "-d", v2]);
+  host.commit("v1");
+  know(&laptop, "");
+  let out = laptop.sign(&[]).unwrap();
+  assert!(out.contains(&format!("You signed {v2} before")), "{out}");
+  assert!(out.contains("Nothing to sign"), "{out}");
+
+  // That kept it.
+  know(&laptop, &both);
+  let out = laptop.sign(&[]).unwrap();
+  assert!(out.contains(&format!("no longer has {v2}")), "{out}");
+  assert!(out.contains("-v2"), "{out}");
+}
+
+#[tokio::test]
+async fn quomodo_sign_recovers_from_a_clock_that_was_ahead() {
+  let host = Host::new("clock");
+  let laptop = Laptop::new(&host);
+  know(&laptop, &host.key.line());
+  let v2 = host.commit("v2\n");
+  let ahead = |hours| {
+    let time = chrono::Utc::now() + chrono::Duration::hours(hours);
+    let time = time.format("%Y%m%dT%H%M%SZ").to_string();
+    host.sign(&time, &v2);
+    format!(":refs/tags/quomodo/web-01/app/{time}")
+  };
+  let (first, second) = (ahead(3), ahead(4));
+
+  // Even with nothing new to sign.
+  let e = laptop.sign(&[]).unwrap_err();
+  assert!(e.contains("is dated later than now"), "{e}");
+  let delete = format!("git push origin {second} {first}");
+  assert!(e.contains(&delete), "{e}");
+  // One of them is enough to be stuck.
+  host.git(&["tag", "-d", &second[":refs/tags/".len()..]]);
+  let e = laptop.sign(&["web-01/app"]).unwrap_err();
+  let delete = format!("git push origin {first}");
+  assert!(e.contains(&delete), "{e}");
+  let status = Command::new("sh")
+    .args(["-c", &delete])
+    .current_dir(&laptop.dir)
+    .status()
+    .unwrap();
+  assert!(status.success());
+
+  // Still what the next one is compared with.
+  host.commit("v3\n");
+  let out = laptop.sign(&["web-01/app"]).unwrap();
+  assert!(out.contains("-v2"), "{out}");
+  assert_eq!(host.deployed().await, "v3\n");
 }
 
 #[tokio::test]
@@ -1224,12 +1385,96 @@ async fn quomodo_sign_hides_nothing() {
     ["logo.png", "run.sh", "shared/main.cf", "web.container"]
   );
   assert_eq!(read.skipped_links.len(), 3);
+  // Another deploy waits for this one.
+  drop(pulled);
 
   // Text that takes the place of a binary file is shown in full.
   host.write("stacks/app/logo.png", "now text\n");
   host.commit_all();
   let out = laptop.sign(&["web-01/app"]).unwrap();
   assert!(out.contains("+now text"), "{out}");
+
+  // Nor does a line that looks like diff's own note.
+  host.write("stacks/app/logo.png", "now text");
+  host.commit_all();
+  let out = laptop.sign(&["web-01/app"]).unwrap();
+  assert!(
+    out.contains("\n-now text\n+now text\n\\ No newline"),
+    "{out}"
+  );
+  host.write(
+    "stacks/app/logo.png",
+    "now text\n\\ No newline at end of file\n",
+  );
+  host.commit_all();
+  let out = laptop.sign(&["web-01/app"]).unwrap();
+  assert!(out.contains("+\\ No newline at end of file"), "{out}");
+
+  // A checkout ends a link's target at a zero byte, and so finds a file
+  // that isn't in the way the link is stored.
+  host.git(&["checkout", "-q", "-f", "HEAD"]);
+  let before = host.git(&["rev-parse", "HEAD"]);
+  let target = host.git_stdin(
+    &["hash-object", "-w", "--stdin"],
+    "../../shared/main.cf\0gone",
+  );
+  host.git(&[
+    "update-index",
+    "--add",
+    "--cacheinfo",
+    &format!("120000,{target},stacks/app/hidden.container"),
+  ]);
+  host.git(&["commit", "-q", "-m", "x"]);
+  let clone = host.dir.join("zero-byte");
+  host.git(&["clone", "-q", ".", clone.to_str().unwrap()]);
+  assert_eq!(
+    std::fs::read_to_string(
+      clone.join("stacks/app/hidden.container")
+    )
+    .unwrap(),
+    "shared by link\n"
+  );
+  let e = laptop.sign(&["web-01/app"]).unwrap_err();
+  assert!(e.contains("Don't sign it"), "{e}");
+  host.git(&["reset", "-q", "--hard", &before]);
+
+  // Nor does it make an empty directory, so a link through one breaks.
+  // Git writes no such tree, but takes one.
+  host.git(&["reset", "-q", "--hard", &before]);
+  let empty =
+    host.git(&["hash-object", "-t", "tree", "-w", "/dev/null"]);
+  let through = host
+    .git_stdin(&["hash-object", "-w", "--stdin"], "empty/../run.sh");
+  let app_tree = host.git(&["ls-tree", "HEAD:stacks/app"]);
+  let app_tree = host.git_stdin(
+    &["mktree"],
+    &format!(
+      "{app_tree}\n040000 tree {empty}\tempty\n120000 blob {through}\tthrough\n"
+    ),
+  );
+  let stacks = host.git_stdin(
+    &["mktree"],
+    &format!("040000 tree {app_tree}\tapp\n"),
+  );
+  let root = host.git(&["ls-tree", "HEAD"]);
+  let root = root
+    .lines()
+    .filter(|line| !line.ends_with("\tstacks"))
+    .map(|line| format!("{line}\n"))
+    .collect::<String>();
+  let root = host.git_stdin(
+    &["mktree"],
+    &format!("{root}040000 tree {stacks}\tstacks\n"),
+  );
+  let commit = host.git(&["commit-tree", &root, "-m", "x"]);
+  host.git(&["reset", "-q", "--hard", &commit]);
+  let out = laptop.sign(&["web-01/app"]).unwrap();
+  assert!(out.contains("Not deployed: through: "), "{out}");
+  let (pulled, _) = host.deploy().await.unwrap().unwrap();
+  let read = crate::quadlet::read_stack_files(&pulled).await.unwrap();
+  assert!(read.files.iter().all(|f| f.path != "through"));
+  drop(pulled);
+  host.git(&["reset", "-q", "--hard", &before]);
 
   // Two files of one name, or one with no directory above it. Git writes
   // no such tree, but takes one.
@@ -1264,6 +1509,40 @@ async fn quomodo_sign_hides_nothing() {
   }
   host.git(&["reset", "-q", "--soft", &head]);
 
+  // Which file it is must be plain. macOS takes no such name.
+  #[cfg(target_os = "linux")]
+  {
+    use std::os::unix::ffi::OsStrExt;
+
+    let name = app.join(std::ffi::OsStr::from_bytes(b"\xff.conf"));
+    std::fs::write(&name, "x").unwrap();
+    host.commit_all();
+    let e = laptop.sign(&["web-01/app"]).unwrap_err();
+    assert!(e.contains("not valid UTF-8"), "{e}");
+    host.git(&["reset", "-q", "--hard", &head]);
+
+    // Linux follows 40 links on one path, the directories' included.
+    host.write("shared/deep/0", "at the end\n");
+    for i in 1..=40 {
+      std::os::unix::fs::symlink(
+        (i - 1).to_string(),
+        host.dir.join(format!("repo/shared/deep/{i}")),
+      )
+      .unwrap();
+    }
+    link("../../shared/deep", "deep");
+    host.commit_all();
+    let out = laptop.sign(&["web-01/app"]).unwrap();
+    assert!(out.contains("=== deep/39 (new)"), "{out}");
+    assert!(out.contains("Not deployed: deep/40: "), "{out}");
+    let (pulled, _) = host.deploy().await.unwrap().unwrap();
+    let read =
+      crate::quadlet::read_stack_files(&pulled).await.unwrap();
+    let has = |name: &str| read.files.iter().any(|f| f.path == name);
+    assert!(has("deep/39") && !has("deep/40"));
+    host.git(&["reset", "-q", "--hard", &head]);
+  }
+
   // Straight after the other key, so the time must move past its tag. One
   // far ahead is not stepped over.
   let ahead = chrono::Utc::now() + chrono::Duration::minutes(5);
@@ -1275,13 +1554,7 @@ async fn quomodo_sign_hides_nothing() {
   host.git(&["tag", "-d", &tag]);
 
   // Once the other key is known, it is.
-  let config = laptop.dir.join("config/quomodo");
-  std::fs::create_dir_all(&config).unwrap();
-  std::fs::write(
-    config.join("signers"),
-    format!("# spare\n{}\n", laptop.public("other")),
-  )
-  .unwrap();
+  know(&laptop, &format!("# spare\n{}\n", laptop.public("other")));
   laptop.sign_with("other", &["web-01/app"]).unwrap();
   let out = laptop.sign(&["web-01/app"]).unwrap();
   assert!(!out.contains("not signed by"), "{out}");
