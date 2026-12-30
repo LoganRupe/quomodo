@@ -1138,6 +1138,8 @@ export interface PeripheryInformation {
 	rootless?: boolean;
 	/** The user the agent runs as. */
 	user?: string;
+	/** Whether the agent only deploys commits signed for its host. */
+	signed_deploys?: boolean;
 }
 
 export type GetPeripheryInformationResponse = PeripheryInformation;
@@ -1692,6 +1694,12 @@ export interface StackInfo {
 	latest_hash?: string;
 	/** Latest commit message, or null */
 	latest_message?: string;
+	/**
+	 * Set while the latest files wait for a signature, on a Server that
+	 * only takes signed deploys. It is what `quomodo-sign` takes to sign
+	 * them. This is updated whenever the stack cache refreshes.
+	 */
+	awaiting_signature?: string;
 }
 
 /**
@@ -2536,6 +2544,12 @@ export interface StackListItemInfo {
 	deployed_hash?: string;
 	/** Latest short commit hash, or null. */
 	latest_hash?: string;
+	/**
+	 * Set while the latest files wait for a signature, on a Server that
+	 * only takes signed deploys. It is what `quomodo-sign` takes to sign
+	 * them.
+	 */
+	awaiting_signature?: string;
 	/**
 	 * CPU and memory summed over the stack's running containers,
 	 * including pod members.
