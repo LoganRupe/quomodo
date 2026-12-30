@@ -63,6 +63,13 @@
 #      refused, a stack joining another's network deployed in parallel
 #      ahead of it, a failed unit started again by a redeploy with no
 #      changes, and a destroy that keeps the slices
+#  12. with signed_deploys on, a Stack nobody signed waits, and that is no
+#      failure; quomodo-sign signs it and the push webhook deploys it; what
+#      is merged after that waits while the signed commit keeps running and
+#      restarts. Refused: a tag by another key, an older tag, a pre deploy
+#      command, another run directory, DestroyStack, PruneSystem and
+#      CloneRepo. A rootless agent refuses a policy its own user can write.
+#      Removing the line from the agent's config turns it off
 #
 # Usage: scripts/e2e.sh              (from the repo root; needs docker, cargo, python3, openssl)
 #        KEEP=1 scripts/e2e.sh       (leave everything running for a look)
@@ -500,6 +507,32 @@ elif cmd == "stack-paths":
     if os.listdir(victim) != ["sentinel"] or open(victim + "/sentinel").read() != "untouched\n": raise SystemExit("commit %s was cloned into: %s" % (victim, os.listdir(victim)))
     if files(i): raise SystemExit("a commit that does not exist was read: %s" % files(i)[:20])
     print("/ read the repo root, 4 run directories and an absolute commit refused")
+elif cmd == "try":
+    # Any execution, printed whether it worked or not.
+    u = api("execute", sys.argv[2], json.loads(sys.argv[3]))
+    if "error" not in u and update_id(u): u = wait_update(update_id(u))
+    print("success:", u.get("success", False))
+    for l in u.get("logs", []): print("[%s]" % l["stage"], l["stdout"], l["stderr"], sep="\n")
+    if "error" in u: print(u["error"])
+elif cmd == "awaiting":
+    api("write", "RefreshStackCache", {"stack": STACK})
+    print(api("read", "ListStacks", {"query": {"names": [STACK]}})[0]["info"].get("awaiting_signature") or "no")
+elif cmd == "signed-deploys":
+    print(api("read", "GetPeripheryInformation", {"server": SERVER}).get("signed_deploys"))
+elif cmd == "update-stack":
+    r = api("write", "UpdateStack", {"id": STACK, "config": json.loads(sys.argv[2])})
+    if "error" in r: raise SystemExit("UpdateStack failed: %s" % r["error"])
+elif cmd == "create-repo":
+    r = api("write", "CreateRepo", {"name": "e2e-repo", "config": {"server_id": SERVER, "git_provider": "$BRIDGE_IP:$GIT_PORT", "git_https": False, "repo": "e2e.git", "branch": "main"}})
+    if "error" in r: raise SystemExit("CreateRepo failed: %s" % r["error"])
+elif cmd == "push-hook":
+    # What a git server sends Core when the ref named is pushed.
+    import hashlib, hmac
+    body = json.dumps({"ref": sys.argv[2]}).encode()
+    sig = "sha256=" + hmac.new(b"e2e-hook-secret", body, hashlib.sha256).hexdigest()
+    st = api("read", "GetStack", {"stack": STACK})
+    url = BASE + "/listener/github/stack/%s/deploy" % st["_id"]["\$oid"]
+    urllib.request.urlopen(urllib.request.Request(url, data=body, headers={"x-hub-signature-256": sig}), timeout=30, context=TLS)
 elif cmd == "test-alerter":
     u = api("execute", "TestAlerter", {"alerter": "e2e-hook"})
     if "error" in u: raise SystemExit("TestAlerter refused: %s" % u["error"])
@@ -1088,5 +1121,143 @@ aexec systemctl --user is-active r-solo.service >/dev/null 2>&1 && fail "r-solo.
 hexec test ! -e "$RD" || fail "rootless stack directory still present"
 hexec grep -q '"e2e-rootless/r.pod": 1' /home/alice/.local/share/quomodo/idmap.json || fail "destroy gave back a slice"
 echo "rootless stack destroyed, slices kept"
+
+log "12. signed deploys"
+SG_STACK=e2e-signed; SG_DIR=/etc/containers/systemd/$SG_STACK
+SG="env E2E_STACK=$SG_STACK E2E_RUN_DIR=signed $API"
+mkdir -p "$WORK/git/work/signed"
+signed_unit() {
+  cat > "$WORK/git/work/signed/signed.container" <<UNIT
+[Container]
+Image=docker.io/library/alpine:3.20
+ContainerName=e2e-signed
+Exec=sh -c 'echo $1; exec sleep infinity'
+[Install]
+WantedBy=multi-user.target
+UNIT
+}
+signed_unit v1; publish "signed v1"
+# What someone who signs has: a clone, and a key. Throwaway keys in files
+# here. The agent's tests cover security keys.
+git clone -q "$WORK/git/e2e.git" "$WORK/laptop"
+for key in key spare other; do ssh-keygen -q -t ed25519 -N '' -f "$WORK/$key"; done
+sign() {
+  (cd "$WORK/laptop" && printf 'y\ny\n' | XDG_CONFIG_HOME="$WORK/config" GIT_CONFIG_GLOBAL=/dev/null \
+    GIT_COMMITTER_NAME=e2e GIT_COMMITTER_EMAIL=e2e@test "$ROOT/scripts/quomodo-sign" --key "$WORK/${KEY:-key}" "$@") \
+    && git -C "$WORK/git/e2e.git" update-server-info
+}
+expect() { # <text> <command...>: the command's output has the text
+  local want=$1 out; shift
+  out=$("$@" 2>&1) || true
+  grep -qF -- "$want" <<< "$out" || { echo "$out" | tail -30; fail "expected '$want' from: $*"; }
+}
+set_signed() { # <server helper> <on|off>: wait for Core to see the agent's setting
+  for i in $(seq 1 60); do [ "$($1 server-state)" = "Ok" ] && [ "$($1 signed-deploys)" = "$2" ] && return; sleep 1; done
+  fail "Core shows signed_deploys as $($1 signed-deploys), expected $2"
+}
+hexec sh -c "cat > /etc/quomodo/signed-deploys.toml <<CFG
+host = \"web-01\"
+signers = [
+  \"$(cat "$WORK/key.pub")\",
+  \"$(cat "$WORK/spare.pub")\",
+]
+[[stack]]
+name = \"$SG_STACK\"
+repo = \"http://$BRIDGE_IP:$GIT_PORT/e2e.git\"
+run_directory = \"signed\"
+CFG
+chmod 644 /etc/quomodo/signed-deploys.toml
+echo 'signed_deploys = \"/etc/quomodo/signed-deploys.toml\"' >> /etc/quomodo/config.toml"
+hexec systemctl restart quomodo-agent
+set_signed "$API" True
+$SG create-stack >/dev/null
+$SG update-stack '{"webhook_secret": "e2e-hook-secret"}'
+[ "$($SG awaiting)" = "web-01/$SG_STACK=signed" ] || fail "an unsigned stack shows awaiting '$($SG awaiting)'"
+for typ in DeployStack DeployStackIfChanged; do
+  OUT=$($SG try $typ "{\"stack\": \"$SG_STACK\"}")
+  grep -q "success: True" <<< "$OUT" && grep -q "quomodo-sign web-01/$SG_STACK=signed" <<< "$OUT" || { echo "$OUT"; fail "$typ of an unsigned stack did not wait for a signature"; }
+done
+hexec test ! -e $SG_DIR || fail "an unsigned stack was installed"
+echo "unsigned: waiting, not failed, nothing installed"
+
+running() { hexec podman logs --tail 1 e2e-signed 2>/dev/null || true; }
+runs() { # <version> <when>
+  for i in $(seq 1 60); do [ "$(running)" = "$1" ] && return; sleep 1; done
+  tail -20 "$WORK/core.log"; fail "'$(running)' runs $2, expected $1"
+}
+sign "web-01/$SG_STACK=signed" >/dev/null || fail "quomodo-sign failed"
+$SG push-hook "$(git -C "$WORK/git/e2e.git" for-each-ref --format='%(refname)' refs/tags/quomodo | tail -1)"
+runs v1 "after signing it"
+for i in $(seq 1 30); do [ "$($SG state)" = running ] && break; sleep 2; done
+[ "$($SG awaiting)" = no ] || fail "still awaiting a signature after a signed deploy"
+$SG DeployStackIfChanged | grep -q '"noop": true' || fail "a second DeployStackIfChanged redeployed the signed commit"
+echo "signed: the push webhook deployed v1"
+
+signed_unit v2; publish "signed v2"
+$SG push-hook refs/heads/main
+expect "Waiting for a signature" $SG try DeployStackIfChanged "{\"stack\": \"$SG_STACK\"}"
+[ "$($SG awaiting)" = "web-01/$SG_STACK=signed" ] || fail "a merged change does not show as awaiting a signature"
+expect "which is not the latest" $SG try DeployStack "{\"stack\": \"$SG_STACK\"}"
+$SG RestartStack >/dev/null || fail "RestartStack failed on a signed host"
+runs v1 "with only v1 signed"
+echo "merged, not signed: v1 keeps running and restarts"
+
+KEY=other sign "web-01/$SG_STACK=signed" >/dev/null || fail "quomodo-sign failed with the other key"
+expect "not in this host's signers" $SG try DeployStack "{\"stack\": \"$SG_STACK\"}"
+expect "not in this host's signers" $SG try DeployStackIfChanged "{\"stack\": \"$SG_STACK\"}"
+drop_newest_tag() {
+  git -C "$WORK/git/e2e.git" for-each-ref --format='%(refname)' refs/tags/quomodo | tail -1 \
+    | xargs git -C "$WORK/git/e2e.git" update-ref -d
+  git -C "$WORK/git/e2e.git" update-server-info
+}
+drop_newest_tag
+$SG update-stack '{"pre_deploy": {"path": "", "command": "touch /tmp/from-core"}}'
+expect "Core sent a pre deploy command" $SG try DeployStack "{\"stack\": \"$SG_STACK\"}"
+hexec test ! -e /tmp/from-core || fail "Core's pre deploy command ran"
+$SG update-stack '{"pre_deploy": {"path": "", "command": ""}, "run_directory": "e2e"}'
+expect "run directory" $SG try DeployStack "{\"stack\": \"$SG_STACK\"}"
+$SG update-stack '{"run_directory": "signed"}'
+$SG create-repo
+for req in "DestroyStack {\"stack\":\"$SG_STACK\"}" "PruneSystem {\"server\":\"$HOST_NAME\"}" "CloneRepo {\"repo\":\"e2e-repo\"}"; do
+  expect "only takes signed deploys" $SG try ${req%% *} "${req#* }"
+done
+runs v1 "after the refusals"
+echo "refused: another key, a pre deploy command, another run directory, destroy, prune, clone"
+
+KEY=spare; mkdir -p "$WORK/config/quomodo"; cat "$WORK/key.pub" "$WORK/spare.pub" > "$WORK/config/quomodo/signers"
+sign > "$WORK/sign.log" || { cat "$WORK/sign.log"; fail "quomodo-sign with the spare key failed"; }
+unset KEY
+grep -q -- "-Exec=sh -c 'echo v1" "$WORK/sign.log" && grep -q "+Exec=sh -c 'echo v2" "$WORK/sign.log" || { cat "$WORK/sign.log"; fail "quomodo-sign did not show the diff since v1"; }
+$SG DeployStackIfChanged
+runs v2 "after signing it"
+drop_newest_tag
+expect "already accepted" $SG try DeployStack "{\"stack\": \"$SG_STACK\"}"
+runs v2 "after an older tag was offered"
+hexec sh -c 'ls -A /var/lib/quomodo/signed/work' | grep -q . && fail "a signed checkout was left behind"
+echo "v2 signed with the spare key deployed, v1's older tag refused"
+
+# The rootless agent, with a policy alice could change, then root's.
+hexec sh -c "install -o alice -m 644 /etc/quomodo/signed-deploys.toml /home/alice/policy.toml
+echo 'signed_deploys = \"/home/alice/policy.toml\"' >> /home/alice/.config/quomodo/config.toml"
+aexec systemctl --user restart quomodo-agent
+set_signed "$RL" True
+RS="env E2E_SERVER=$RL_SERVER E2E_STACK=e2e-rootless-signed E2E_RUN_DIR=signed $API"
+$RS create-stack >/dev/null
+expect "must be owned by uid 0" $RS try DeployStack '{"stack": "e2e-rootless-signed"}'
+hexec sed -i 's#/home/alice/policy.toml#/etc/quomodo/signed-deploys.toml#' /home/alice/.config/quomodo/config.toml
+aexec systemctl --user restart quomodo-agent; sleep 2
+set_signed "$RL" True
+expect "Stack 'e2e-rootless-signed' is not in this host's signed deploys policy" $RS try DeployStack '{"stack": "e2e-rootless-signed"}'
+echo "rootless: a policy alice owns is refused, root's is read"
+
+signed_unit v3; publish "signed v3"
+hexec sed -i '/^signed_deploys/d' /etc/quomodo/config.toml
+hexec systemctl restart quomodo-agent
+set_signed "$API" False
+$SG DeployStackIfChanged
+runs v3 "with signed deploys off"
+[ "$($SG awaiting)" = no ] || fail "awaiting a signature with signed deploys off"
+$SG DestroyStack
+echo "off again: v3 deployed unsigned, and Core can destroy the stack"
 
 log "PASS"

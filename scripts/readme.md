@@ -5,6 +5,8 @@
   systemd, podman and the agent, and checks deploys, restarts, user
   namespace slices and teardown. Needs docker, cargo and python3; the header
   lists what it proves and its options.
+- `quomodo-sign`: signs a deploy for a host with
+  [signed deploys](../docs/signed-deploys.md) on. This one is for users.
 - `e2e/agent-host.Dockerfile`: the throwaway agent host `e2e.sh` and
   `demo.sh` run.
 - `demo.sh`: a throwaway home lab for screenshots and demos. Four agent
