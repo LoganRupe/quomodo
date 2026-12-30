@@ -421,7 +421,9 @@ impl Signed {
       serde_json::to_writer(&file, tag)?;
       // Or losing power could leave an empty file, which stops deploys.
       file.sync_all()?;
-      std::fs::rename(&tmp, &path)
+      std::fs::rename(&tmp, &path)?;
+      // Or it could bring the older record back.
+      std::fs::File::open(&self.directory)?.sync_all()
     };
     write().with_context(|| format!("Failed to write {path:?}"))
   }

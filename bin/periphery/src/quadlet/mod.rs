@@ -66,6 +66,13 @@ pub async fn pull_or_clone_stack(
     );
   }
 
+  // Turned off since Core asked. This would deploy the branch as it is.
+  if let CoreRead::Commit(Some(_)) = core_read {
+    return Err(anyhow!(
+      "Core asked for the signed commit, and this host no longer goes by signatures. Deploy again"
+    ));
+  }
+
   if repo.is_none() && stack.config.repo.is_empty() {
     return Err(anyhow!(
       "Stack has no repo configured. Attach a linked Repo or set repo / branch."

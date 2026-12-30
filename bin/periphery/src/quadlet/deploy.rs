@@ -633,10 +633,9 @@ async fn target_path(
 }
 
 fn tmp_path(path: &Path) -> PathBuf {
-  path.with_extension(format!(
-    "{}.quomodo-tmp",
-    path.extension().and_then(|e| e.to_str()).unwrap_or("")
-  ))
+  // No file of the Stack can have this name.
+  path
+    .with_file_name(format!(".{}.quomodo-tmp", uuid::Uuid::new_v4()))
 }
 
 /// Give `to` the permission bits of `from`, if they differ.
@@ -1843,6 +1842,9 @@ mod tests {
 
     let mut p = Prepared::default();
     p.write.insert("entrypoint.sh".into(), "#!/bin/sh\n".into());
+    // Once the name `logo.png` was copied under.
+    let beside = "assets/logo.png.quomodo-tmp";
+    p.write.insert(beside.into(), "beside".into());
     p.blobs.insert(
       "assets/logo.png".into(),
       quadlet::sha256_file(&source.join("assets/logo.png")).unwrap(),
@@ -1854,6 +1856,10 @@ mod tests {
     assert_eq!(
       std::fs::read(target.join("assets/logo.png")).unwrap(),
       png
+    );
+    assert_eq!(
+      std::fs::read_to_string(target.join(beside)).unwrap(),
+      "beside"
     );
     assert_eq!(
       std::fs::metadata(target.join("entrypoint.sh"))
