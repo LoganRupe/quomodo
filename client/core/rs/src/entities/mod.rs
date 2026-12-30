@@ -322,7 +322,7 @@ impl<'de> Deserialize<'de> for Version {
       where
         E: serde::de::Error,
       {
-        v.try_into()
+        v.parse()
           .map_err(|e| serde::de::Error::custom(format!("{e:#}")))
       }
 
@@ -350,10 +350,10 @@ impl std::fmt::Display for Version {
   }
 }
 
-impl TryFrom<&str> for Version {
-  type Error = anyhow::Error;
+impl FromStr for Version {
+  type Err = anyhow::Error;
 
-  fn try_from(value: &str) -> Result<Self, Self::Error> {
+  fn from_str(value: &str) -> Result<Self, Self::Err> {
     let mut split = value.split('.');
     let major = split
       .next()
@@ -605,72 +605,6 @@ impl RepoExecutionArgs {
       }
     }
     Ok(res.components().collect())
-  }
-}
-
-#[cfg(test)]
-mod unique_path_tests {
-  use super::*;
-
-  fn args(branch: &str, commit: Option<&str>) -> RepoExecutionArgs {
-    RepoExecutionArgs {
-      name: String::from("app"),
-      provider: String::from("git.example.com"),
-      https: true,
-      account: None,
-      repo: Some(String::from("me/infra")),
-      branch: branch.to_string(),
-      commit: commit.map(str::to_string),
-      destination: None,
-      default_folder: DefaultRepoFolder::NotApplicable,
-    }
-  }
-
-  #[test]
-  fn stays_in_repo_dir() {
-    let root = Path::new("/repo-cache");
-    for (branch, commit, expected) in [
-      ("main", None, "main/%latest"),
-      ("main", Some("latest"), "main/latest"),
-      ("main", Some("%latest"), "main/%25latest"),
-      ("main", Some("abc123"), "main/abc123"),
-      ("feature/x", Some("v1/rc"), "feature%2Fx/v1%2Frc"),
-      ("main", Some("/config/keys"), "main/%2Fconfig%2Fkeys"),
-      ("main", Some("../../x"), "main/..%2F..%2Fx"),
-    ] {
-      assert_eq!(
-        args(branch, commit).unique_path(root).unwrap(),
-        root
-          .join("https:@git.example.com/me%2Finfra")
-          .join(expected)
-      );
-    }
-    let mut bot = args("main", None);
-    bot.account = Some(String::from("bot"));
-    assert_eq!(
-      bot.unique_path(root).unwrap(),
-      root.join("https:bot@git.example.com/me%2Finfra/main/%latest")
-    );
-    let mut http = args("main", None);
-    http.https = false;
-    assert_eq!(
-      http.unique_path(root).unwrap(),
-      root.join("http:@git.example.com/me%2Finfra/main/%latest")
-    );
-    assert!(args("main", Some("..")).unique_path(root).is_err());
-    assert!(args("..", None).unique_path(root).is_err());
-  }
-
-  #[test]
-  fn refuses_a_symlink() {
-    let root = std::env::temp_dir()
-      .join(format!("unique-path-{}", std::process::id()));
-    let repo = root.join("https:@git.example.com/me%2Finfra");
-    std::fs::create_dir_all(&repo).unwrap();
-    std::os::unix::fs::symlink("/", repo.join("main")).unwrap();
-    assert!(args("main", None).unique_path(&root).is_err());
-    assert!(args("other", None).unique_path(&root).is_ok());
-    std::fs::remove_dir_all(&root).unwrap();
   }
 }
 
@@ -1545,4 +1479,70 @@ pub fn resource_link(
     }
   };
   format!("{host}{path}")
+}
+
+#[cfg(test)]
+mod unique_path_tests {
+  use super::*;
+
+  fn args(branch: &str, commit: Option<&str>) -> RepoExecutionArgs {
+    RepoExecutionArgs {
+      name: String::from("app"),
+      provider: String::from("git.example.com"),
+      https: true,
+      account: None,
+      repo: Some(String::from("me/infra")),
+      branch: branch.to_string(),
+      commit: commit.map(str::to_string),
+      destination: None,
+      default_folder: DefaultRepoFolder::NotApplicable,
+    }
+  }
+
+  #[test]
+  fn stays_in_repo_dir() {
+    let root = Path::new("/repo-cache");
+    for (branch, commit, expected) in [
+      ("main", None, "main/%latest"),
+      ("main", Some("latest"), "main/latest"),
+      ("main", Some("%latest"), "main/%25latest"),
+      ("main", Some("abc123"), "main/abc123"),
+      ("feature/x", Some("v1/rc"), "feature%2Fx/v1%2Frc"),
+      ("main", Some("/config/keys"), "main/%2Fconfig%2Fkeys"),
+      ("main", Some("../../x"), "main/..%2F..%2Fx"),
+    ] {
+      assert_eq!(
+        args(branch, commit).unique_path(root).unwrap(),
+        root
+          .join("https:@git.example.com/me%2Finfra")
+          .join(expected)
+      );
+    }
+    let mut bot = args("main", None);
+    bot.account = Some(String::from("bot"));
+    assert_eq!(
+      bot.unique_path(root).unwrap(),
+      root.join("https:bot@git.example.com/me%2Finfra/main/%latest")
+    );
+    let mut http = args("main", None);
+    http.https = false;
+    assert_eq!(
+      http.unique_path(root).unwrap(),
+      root.join("http:@git.example.com/me%2Finfra/main/%latest")
+    );
+    assert!(args("main", Some("..")).unique_path(root).is_err());
+    assert!(args("..", None).unique_path(root).is_err());
+  }
+
+  #[test]
+  fn refuses_a_symlink() {
+    let root = std::env::temp_dir()
+      .join(format!("unique-path-{}", std::process::id()));
+    let repo = root.join("https:@git.example.com/me%2Finfra");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::os::unix::fs::symlink("/", repo.join("main")).unwrap();
+    assert!(args("main", None).unique_path(&root).is_err());
+    assert!(args("other", None).unique_path(&root).is_ok());
+    std::fs::remove_dir_all(&root).unwrap();
+  }
 }
