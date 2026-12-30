@@ -561,6 +561,7 @@ fn newest_tag_is_the_latest_time() {
 5\trefs/tags/quomodo/web-01/app/x/20270101T000000Z
 6\trefs/tags/quomodo/web-01/app2/20270101T000000Z
 7\trefs/heads/refs/tags/quomodo/web-01/app/20270101T000000Z
+8\trefs/tags/quomodo/web-01/app/20261231T235960Z
 ";
   assert_eq!(
     tag::newest(refs, "quomodo/web-01/app/").as_deref(),

@@ -4,7 +4,7 @@
 //! another host, Stack or time.
 
 use anyhow::{Context, anyhow};
-use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
+use chrono::{DateTime, NaiveDateTime, TimeDelta, Timelike, Utc};
 
 use super::{
   policy::{Policy, StackPolicy, normal_directory},
@@ -37,10 +37,12 @@ pub fn newest(refs: &str, prefix: &str) -> Option<String> {
     .map(str::to_string)
 }
 
-/// Fixed width, so times also compare as text.
+/// Fixed width, so times also compare as text. No leap second either:
+/// `quomodo-sign` doesn't take one.
 fn parse_time(time: &str) -> Option<DateTime<Utc>> {
   let parsed = NaiveDateTime::parse_from_str(time, TIME_FORMAT)
     .ok()?
+    .with_nanosecond(0)?
     .and_utc();
   (parsed.format(TIME_FORMAT).to_string() == time).then_some(parsed)
 }
