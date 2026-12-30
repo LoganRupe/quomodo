@@ -48,6 +48,11 @@ Breaking one of these is a bug, whatever the change was for.
   container a fixed 65536-id slice, recorded in `idmap.json`. A slice is never
   reused or moved. A rootless agent takes them from its user's own
   subordinate ids, counting up from 1, so adding a range never moves a slice.
+- **Signed deploys can't be got round from Core.** With `signed_deploys` on,
+  nothing Core sends may choose what the agent installs or runs. Every request
+  is listed in `allowed` in `bin/periphery/src/signed/mod.rs`, so a new one
+  has to be decided on there. A setting on Core that turns the check off, or
+  weakens it, breaks this.
 - **Names stay.** Crates are `komodo_*` and `periphery`; env vars start with
   `KOMODO_` and `PERIPHERY_`. Renaming them breaks every install.
 - **Removed on purpose:** docker, compose, Swarm, Deployments, Builds,

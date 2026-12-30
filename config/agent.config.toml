@@ -79,6 +79,18 @@ connect_as = ""
 ## not run as root
 # quadlet_dir = "/etc/containers/systemd"
 
+##################
+# SIGNED DEPLOYS #
+##################
+
+## Only deploy commits signed for this host, by the signers in this policy
+## file. The file must belong to root and be writable by nobody else, and a
+## rootless agent must be able to read it. To turn it off, remove this line
+## and restart the agent. See docs/signed-deploys.md.
+## Env: PERIPHERY_SIGNED_DEPLOYS
+## Default: none, off
+# signed_deploys = "/etc/quomodo/signed-deploys.toml"
+
 #########
 # STATS #
 #########
