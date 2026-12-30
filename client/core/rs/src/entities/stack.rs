@@ -165,6 +165,10 @@ pub struct StackInfo {
   /// than the latest. This is updated whenever the stack cache refreshes.
   #[serde(default)]
   pub signed_hash: Option<String>,
+  /// Hash over the deployed files, binary ones included, if the last deploy
+  /// was a signed one, or null.
+  #[serde(default)]
+  pub deployed_files_hash: Option<String>,
 }
 
 #[typeshare(serialized_as = "Partial<StackConfig>")]

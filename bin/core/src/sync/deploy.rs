@@ -10,9 +10,7 @@ use komodo_client::{
   api::execute::DeployStack,
   entities::{
     ResourceTarget,
-    repo::{PartialRepoConfig, Repo},
-    resource::Resource,
-    stack::{PartialStackConfig, Stack, StackConfigDiff, StackState},
+    stack::{PartialStackConfig, Stack, StackConfig, StackState},
     sync::SyncDeployTarget,
     toml::ResourceToml,
     update::Log,
@@ -20,7 +18,6 @@ use komodo_client::{
   },
 };
 use mogh_resolver::Resolve;
-use partial_derive2::MaybeNone as _;
 use uuid::Uuid;
 
 use crate::{
@@ -200,54 +197,6 @@ pub async fn build_deploy_cache(
   )
 }
 
-/// What the toml changes in a resource's config.
-fn config_diff<R: ResourceSyncTrait>(
-  toml: &ResourceToml<R::PartialConfig>,
-  original: &Resource<R::Config, R::Info>,
-) -> anyhow::Result<R::ConfigDiff> {
-  // Merge toml resource config (partial) onto default resource config.
-  let config: R::Config = toml.config.clone().into();
-  let mut diff = R::get_diff(original.config.clone(), config.into())?;
-  R::validate_diff(&mut diff);
-  Ok(diff)
-}
-
-/// Whether a config field that affects what gets installed changes.
-fn config_changed(diff: &StackConfigDiff) -> bool {
-  diff.server_id.is_some()
-    || diff.run_directory.is_some()
-    || diff.skip_secret_interp.is_some()
-    || diff.secrets_collection.is_some()
-    || diff.linked_repo.is_some()
-    || diff.repo.is_some()
-    || diff.branch.is_some()
-    || diff.commit.is_some()
-    || diff.clone_path.is_some()
-}
-
-/// Whether the toml changes anything a host's signed deploys policy goes by.
-/// `repo` is the Stack's linked Repo, if the toml has it.
-pub fn policy_input_changed(
-  toml: &ResourceToml<PartialStackConfig>,
-  original: &Stack,
-  repo: Option<(&ResourceToml<PartialRepoConfig>, &Repo)>,
-) -> anyhow::Result<bool> {
-  let diff = config_diff::<Stack>(toml, original)?;
-  let repo_changes = match repo {
-    Some((toml, repo)) => !config_diff::<Repo>(toml, repo)?.is_none(),
-    None => false,
-  };
-  Ok(
-    repo_changes
-      || config_changed(&diff)
-      || diff.git_provider.is_some()
-      || diff.git_https.is_some()
-      || diff.git_account.is_some()
-      || diff.pre_deploy.is_some()
-      || diff.post_deploy.is_some(),
-  )
-}
-
 type BuildRes<'a> = std::pin::Pin<
   Box<
     dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a,
@@ -373,8 +322,25 @@ fn build_cache_for_stack<'a>(
           }
         }
 
-        let diff = config_diff::<Stack>(stack, original)?;
-        if config_changed(&diff) {
+        // Merge toml resource config (partial) onto default resource config.
+        let config: StackConfig = stack.config.clone().into();
+        let config: PartialStackConfig = config.into();
+
+        let mut diff =
+          Stack::get_diff(original.config.clone(), config)?;
+
+        Stack::validate_diff(&mut diff);
+        // Only config fields that affect what gets installed.
+        let changed = diff.server_id.is_some()
+          || diff.run_directory.is_some()
+          || diff.skip_secret_interp.is_some()
+          || diff.secrets_collection.is_some()
+          || diff.linked_repo.is_some()
+          || diff.repo.is_some()
+          || diff.branch.is_some()
+          || diff.commit.is_some()
+          || diff.clone_path.is_some();
+        if changed {
           cache.insert(
             target,
             Some((String::from("stack config has changed"), after)),

@@ -131,38 +131,11 @@ pub struct Waiting {
   pub signed_hash: Option<String>,
 }
 
-pub async fn check_waiting(
-  stack: &Stack,
+/// `deployed` is `StackInfo::deployed_files_hash`.
+pub fn check_waiting(
   latest: &RemoteStackContents,
   signed: &SignedStack,
-) -> Waiting {
-  let deployed = match &stack.info.deployed_hash {
-    Some(commit) if signed.contents.is_some() => {
-      get_repo_stack_contents_at(stack, &latest.clone, commit)
-        .await
-        .ok()
-        .map(|read| as_deployed(stack, read))
-    }
-    _ => None,
-  };
-  waiting(latest, signed, deployed.as_ref())
-}
-
-/// The run directory may have been another one of the same commit then.
-fn as_deployed(
-  stack: &Stack,
-  read: RemoteStackContents,
-) -> RemoteStackContents {
-  RemoteStackContents {
-    files: stack.info.deployed_contents.clone().unwrap_or_default(),
-    ..read
-  }
-}
-
-fn waiting(
-  latest: &RemoteStackContents,
-  signed: &SignedStack,
-  deployed: Option<&RemoteStackContents>,
+  deployed: Option<&String>,
 ) -> Waiting {
   let latest = files_hash(latest);
   let sign = || Some(signed.sign.clone());
@@ -173,7 +146,7 @@ fn waiting(
     };
   };
   let signed_files = files_hash(contents);
-  if signed_files != deployed.and_then(files_hash) {
+  if signed_files.as_ref() != deployed {
     // Whatever the latest files are, a deploy does something.
     return Waiting {
       awaiting_signature: None,
@@ -227,10 +200,10 @@ mod tests {
       let Waiting {
         awaiting_signature,
         signed_hash,
-      } = waiting(
+      } = check_waiting(
         &files(latest),
         &signed,
-        deployed.map(files).as_ref(),
+        deployed.and_then(|d| files_hash(&files(d))).as_ref(),
       );
       (awaiting_signature.is_some(), signed_hash)
     };
@@ -238,17 +211,7 @@ mod tests {
     let deploy = |hash: &str| (false, Some(format!("commit-{hash}")));
     let nothing = (false, None);
 
-    // The same commit, and signed for another run directory since.
-    let mut stack = Stack::default();
-    stack.info.deployed_contents = Some(files("old").files);
-    let same = |contents| {
-      files_hash(&as_deployed(&stack, files(contents)))
-        == files_hash(&files(contents))
-    };
-    assert!(same("old") && !same("new"));
-
-    // Nothing signed: never deployed, or from before signing was turned on,
-    // even if that is the latest.
+    // Nothing signed, whatever runs.
     assert_eq!(check("new", None, None), signature);
     assert_eq!(check("new", None, Some("old")), signature);
     assert_eq!(check("new", None, Some("new")), signature);

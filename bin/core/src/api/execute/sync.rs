@@ -17,8 +17,9 @@ use komodo_client::{
     procedure::Procedure,
     repo::Repo,
     server::Server,
-    stack::Stack,
+    stack::{PartialStackConfig, Stack},
     sync::ResourceSync,
+    toml::ResourceToml,
     update::{Log, Update},
     user::sync_user,
   },
@@ -38,7 +39,6 @@ use crate::{
     ResourceSyncTrait,
     deploy::{
       SyncDeployParams, build_deploy_cache, deploy_from_cache,
-      policy_input_changed,
     },
     execute::{ExecuteResourceSync, get_updates_for_execution},
     remote::RemoteResources,
@@ -206,39 +206,9 @@ impl Resolve<ExecuteArgs> for RunSync {
       .cloned()
       .collect::<Vec<_>>();
 
-    // Signing is the last step before a deploy, so don't go by what the
-    // last refresh saw. Nor by a signature the host no longer asks for.
-    let mut check_after = Vec::new();
-    for toml in toml_stacks.iter().filter(|stack| stack.deploy) {
-      let Some(stack) = stacks_by_name.get_mut(&toml.name) else {
-        continue;
-      };
-      if stack.info.awaiting_signature.is_none()
-        && stack.info.signed_hash.is_none()
-        && !takes_only_signed(stack).await
-      {
-        continue;
-      }
-      let repo = all_resources
-        .repos
-        .get(&stack.config.linked_repo)
-        .and_then(|repo| {
-          let toml =
-            resources.repos.iter().find(|r| r.name == repo.name)?;
-          Some((toml, repo))
-        });
-      // What waits is about to change with the config. The deploy asks.
-      if policy_input_changed(toml, stack, repo)? {
-        stack.info.awaiting_signature = None;
-        stack.info.signed_hash = None;
-        check_after.push(stack.clone());
-        continue;
-      }
-      check_signature(stack, &mut update.logs).await;
-      *stack = crate::resource::get::<Stack>(&stack.id).await?;
-    }
-
-    let deploy_cache = build_deploy_cache(SyncDeployParams {
+    let signatures =
+      check_signatures(&toml_stacks, &mut stacks_by_name).await;
+    let mut deploy_cache = build_deploy_cache(SyncDeployParams {
       stacks: &toml_stacks,
       stack_map: &stacks_by_name,
     })
@@ -292,6 +262,14 @@ impl Resolve<ExecuteArgs> for RunSync {
     } else {
       Default::default()
     };
+
+    // What a host's signed deploys policy goes by.
+    let config_changes = !(server_deltas.no_changes()
+      && repo_deltas.no_changes()
+      && stack_deltas.no_changes());
+    if !config_changes {
+      update.logs.extend(signatures.unwrap_or_default());
+    }
 
     // New resource types need to be added here manually.
     if deploy_cache.is_empty()
@@ -378,12 +356,21 @@ impl Resolve<ExecuteArgs> for RunSync {
       Procedure::execute_sync_updates(procedure_deltas).await,
     );
 
+    // The hosts judge a signature by the config as it is now.
+    if config_changes
+      && let Some(logs) =
+        check_signatures(&toml_stacks, &mut stacks_by_name).await
+    {
+      update.logs.extend(logs);
+      deploy_cache = build_deploy_cache(SyncDeployParams {
+        stacks: &toml_stacks,
+        stack_map: &stacks_by_name,
+      })
+      .await?;
+    }
+
     // Execute the deploy cache
     deploy_from_cache(deploy_cache, &mut update.logs).await;
-
-    for stack in &check_after {
-      check_signature(stack, &mut update.logs).await;
-    }
 
     let db = db_client();
 
@@ -444,17 +431,51 @@ fn maybe_extend(logs: &mut Vec<Log>, log: Option<Log>) {
   }
 }
 
-/// Refresh a Stack, and log an error if its host refuses the signature.
-async fn check_signature(stack: &Stack, logs: &mut Vec<Log>) {
-  if let Err(e)
-  | Ok(Refreshed {
-    signed: Some(Err(e)),
-    ..
-  }) = refresh_stack_cache(stack).await
-  {
-    logs.push(Log::error(
-      &format!("Check the signature of Stack {}", stack.name),
-      format_serror(&e.into()),
-    ));
+/// Refresh each Stack to deploy whose host only takes signed deploys, or did.
+/// Signing is the last step before a deploy, so don't go by what the last
+/// refresh saw. Returns an error log for each signature a host refuses, and
+/// `None` if there is no such Stack.
+async fn check_signatures(
+  toml_stacks: &[ResourceToml<PartialStackConfig>],
+  stacks_by_name: &mut HashMap<String, Stack>,
+) -> Option<Vec<Log>> {
+  let waits = |stack: &Stack| {
+    stack.info.awaiting_signature.is_some()
+      || stack.info.signed_hash.is_some()
+  };
+  let mut logs = None;
+  for toml in toml_stacks.iter().filter(|stack| stack.deploy) {
+    // The sync may have yet to create it.
+    let Ok(stack) = crate::resource::get::<Stack>(&toml.name).await
+    else {
+      continue;
+    };
+    let known = stacks_by_name.get_mut(&toml.name);
+    if !waits(&stack)
+      && !known.as_deref().is_some_and(waits)
+      && !takes_only_signed(&stack).await
+    {
+      continue;
+    }
+    let logs = logs.get_or_insert_with(Vec::new);
+    if let Err(e)
+    | Ok(Refreshed {
+      signed: Some(Err(e)),
+      ..
+    }) = refresh_stack_cache(&stack, None).await
+    {
+      logs.push(Log::error(
+        &format!("Check the signature of Stack {}", stack.name),
+        format_serror(&e.into()),
+      ));
+    }
+    // Not its config: what the sync changes there decides a deploy too.
+    if let Some(known) = known
+      && let Ok(stack) =
+        crate::resource::get::<Stack>(&stack.id).await
+    {
+      known.info = stack.info;
+    }
   }
+  logs
 }

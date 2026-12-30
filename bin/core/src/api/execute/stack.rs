@@ -33,8 +33,7 @@ use crate::{
     remote::RemoteStackContents,
     setup_stack_execution,
     signed::{
-      SignedStack, ask_signed_deploys, files_hash, takes_only_signed,
-      waiting_log,
+      SignedStack, ask_signed_deploys, files_hash, waiting_log,
     },
     unchanged,
   },
@@ -157,6 +156,8 @@ impl Resolve<ExecuteArgs> for DeployStack {
       || format!("Failed to get registry token in call to db. Stopping run. | {} | {}", stack.config.registry_provider, stack.config.registry_account),
     )?;
 
+    // It may have restarted with another setting since the last poll.
+    let asked = ask_signed_deploys(&stack).await;
     // Read the latest files from Core's clone so the secret
     // references can be resolved before the agent deploys.
     let Refreshed {
@@ -164,7 +165,8 @@ impl Resolve<ExecuteArgs> for DeployStack {
       signed,
       stack: read_stack,
       repo: read_repo,
-    } = refresh_stack_cache(&stack)
+      ..
+    } = refresh_stack_cache(&stack, asked)
       .await
       .context("Failed to refresh stack files before deploy")?;
     // An update that found the Stack idle can still land after the guard
@@ -207,11 +209,7 @@ impl Resolve<ExecuteArgs> for DeployStack {
       }) => Some((sign, commit, contents)),
       None => None,
     };
-    // Core may not have been able to ask, or go by an answer from before
-    // the agent restarted.
-    if signed.is_none()
-      && ask_signed_deploys(&stack).await != Some(false)
-    {
+    if signed.is_none() && asked != Some(false) {
       return Err(
         anyhow!(
           "The Server's agent did not say whether it only takes signed deploys. Deploy again"
@@ -323,7 +321,7 @@ impl Resolve<ExecuteArgs> for DeployStack {
         };
         // See what waits now. If the agent refused, another signature may
         // have come in.
-        if let Err(e) = refresh_stack_cache(&stack).await {
+        if let Err(e) = refresh_stack_cache(&stack, None).await {
           warn!(
             "Failed to refresh Stack {} after a signed deploy | {e:#}",
             stack.name
@@ -368,6 +366,8 @@ impl Resolve<ExecuteArgs> for DeployStack {
         deployed_contents_hash,
         deployed_hash,
         deployed_message,
+        // This deploy wasn't signed.
+        deployed_files_hash: None,
         latest_units,
         remote_contents: Some(file_contents),
         remote_errors: Some(remote_errors),
@@ -431,6 +431,7 @@ fn signed_info(
     // The same commit as the agent's, which can shorten it differently.
     "info.deployed_hash": &signed.hash,
     "info.deployed_message": commit_message,
+    "info.deployed_files_hash": files_hash(signed),
   })
 }
 
@@ -582,9 +583,18 @@ pub async fn decide_if_changed(
     return Ok(IfChanged::Skip(update));
   }
 
-  let Refreshed { latest, signed, .. } =
-    refresh_stack_cache(&stack).await?;
-  let stack = resource::get::<Stack>(&stack.id).await?;
+  let Refreshed {
+    latest,
+    signed,
+    takes_only_signed,
+    stack: read_stack,
+    ..
+  } = refresh_stack_cache(&stack, None).await?;
+  // With the config the files were read by, and what it stored.
+  let stack = Stack {
+    config: read_stack.config,
+    ..resource::get::<Stack>(&stack.id).await?
+  };
 
   let state = stack_status_cache()
     .get(&stack.id)
@@ -599,11 +609,9 @@ pub async fn decide_if_changed(
     Some(signed) => signed.contents.as_ref(),
     None => Some(&latest),
   };
-  // Nobody could be asked, and the host last said it only takes signed
-  // deploys. DeployStack asks again, and says so if it still can't.
-  let unknown = signed.is_none() && takes_only_signed(&stack).await;
   let unchanged = match would_deploy {
-    Some(_) if unknown => false,
+    // DeployStack asks the agent again, and says so if it still can't.
+    Some(_) if takes_only_signed.is_none() => false,
     Some(contents) => {
       is_deployed(&stack, contents).await?
         && state == StackState::Running
@@ -974,6 +982,7 @@ impl Resolve<ExecuteArgs> for DestroyStack {
         deployed_contents_hash: None,
         deployed_hash: None,
         deployed_message: None,
+        deployed_files_hash: None,
         latest_units: stack.info.latest_units,
         remote_contents: stack.info.remote_contents,
         remote_errors: stack.info.remote_errors,

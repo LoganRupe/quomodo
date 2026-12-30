@@ -1751,6 +1751,11 @@ export interface StackInfo {
      * than the latest. This is updated whenever the stack cache refreshes.
      */
     signed_hash?: string;
+    /**
+     * Hash over the deployed files, binary ones included, if the last deploy
+     * was a signed one, or null.
+     */
+    deployed_files_hash?: string;
 }
 /**
  * A Stack is a directory of podman quadlet unit files

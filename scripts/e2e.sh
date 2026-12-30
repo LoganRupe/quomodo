@@ -462,11 +462,11 @@ elif cmd == "sync-restricted":
     if "error" not in api("read", "GetStack", {"stack": "e2e-unpicked"}): raise SystemExit("the unpicked Stack was created")
     print("only e2e-picked synced")
 elif cmd == "sync-signed":
-    # RunSync with deploy = true on the Stack as it is, or moved to another
-    # run directory; prints what it deployed.
-    config = {k: v for k, v in api("read", "GetStack", {"stack": STACK})["config"].items()
+    # RunSync with deploy = true on the Stack as it is, or as E2E_COPY is, and
+    # any config given; prints what it deployed.
+    config = {k: v for k, v in api("read", "GetStack", {"stack": os.environ.get("E2E_COPY", STACK)})["config"].items()
               if k in ("git_provider", "git_https", "repo", "branch", "run_directory", "webhook_secret")}
-    if sys.argv[2:]: config["run_directory"] = sys.argv[2]
+    if sys.argv[2:]: config.update(json.loads(sys.argv[2]))
     contents = '[[stack]]\nname = "%s"\ndeploy = true\n[stack.config]\nserver_id = "%s"\n' % (STACK, SERVER)
     contents += "".join("%s = %s\n" % (k, json.dumps(v)) for k, v in config.items())
     r = api("write", "CreateResourceSync", {"name": STACK + "-sync", "config": {"file_contents": contents}})
@@ -549,6 +549,9 @@ elif cmd == "update-stack":
 elif cmd == "create-repo":
     r = api("write", "CreateRepo", {"name": "e2e-repo", "config": {"server_id": SERVER, "git_provider": "$BRIDGE_IP:$GIT_PORT", "git_https": False, "repo": "e2e.git", "branch": "main"}})
     if "error" in r: raise SystemExit("CreateRepo failed: %s" % r["error"])
+elif cmd == "create-git-account":
+    r = api("write", "CreateGitProviderAccount", {"account": {"domain": "$BRIDGE_IP:$GIT_PORT", "https": False, "username": "e2e-account", "token": "unused"}})
+    if "error" in r: raise SystemExit("CreateGitProviderAccount failed: %s" % r["error"])
 elif cmd == "create-procedure":
     r = api("write", "CreateProcedure", {"name": "e2e-signed-procedure", "config": {"webhook_secret": "e2e-hook-secret", "stages": [
         {"name": "deploy", "enabled": True, "executions": [{"enabled": True, "execution": {"type": "BatchDeployStackIfChanged", "params": {"pattern": STACK}}}]}]}})
@@ -1343,7 +1346,9 @@ sign "web-01/$SG_STACK" >/dev/null || fail "quomodo-sign failed for v2 again"
 $SG push-hook "$(newest_tag)"
 runs v2 "after signing v2 again"
 sign --commit "$V1" "web-01/$SG_STACK" >/dev/null || fail "quomodo-sign failed for v1 again"
-expect "is not deployed" $SG sync-signed
+# With a change that is no reason to deploy by itself.
+$SG create-git-account
+expect "is not deployed" $SG sync-signed '{"git_account": "e2e-account"}'
 runs v1 "after a sync with v1 signed again"
 expect "nothing to deploy" $SG sync-signed
 echo "going back: a ResourceSync deployed v1 too, once"
@@ -1352,9 +1357,14 @@ echo "going back: a ResourceSync deployed v1 too, once"
 # longer in the policy, and that is no failure.
 mv "$WORK/git/work/late" "$WORK/git/work/moved"; publish "move late"
 hexec sed -i 's/^run_directory = "late"/run_directory = "moved"/' /etc/quomodo/signed-deploys.toml
-OUT=$($LT sync-signed moved 2>&1) || { echo "$OUT"; fail "a sync that moved a stack along with the policy failed"; }
+OUT=$($LT sync-signed '{"run_directory": "moved"}' 2>&1) || { echo "$OUT"; fail "a sync that moved a stack along with the policy failed"; }
 awaits "$LT" "web-01/e2e-late=moved" || fail "a stack a sync moved does not show as awaiting a signature"
 echo "moved by a ResourceSync and the policy at once"
+
+# A Stack the sync creates counts as well.
+OUT=$(env E2E_STACK=e2e-unlisted E2E_COPY=$SG_STACK $API sync-signed 2>&1) || true
+grep -q "RunSync failed.*e2e-unlisted.*signed deploys policy" <<< "$OUT" || { echo "$OUT"; fail "a sync that created a stack the host refuses did not fail"; }
+echo "refused: a ResourceSync that creates a stack the policy doesn't have fails"
 
 # The rootless agent, with a policy alice could change, then root's.
 hexec sh -c "install -o alice -m 644 /etc/quomodo/signed-deploys.toml /home/alice/policy.toml

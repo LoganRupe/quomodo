@@ -146,7 +146,7 @@ impl Resolve<WriteArgs> for RefreshStackCache {
     )
     .await?;
 
-    refresh_stack_cache(&stack).await?;
+    refresh_stack_cache(&stack, None).await?;
 
     Ok(NoData {})
   }
@@ -168,15 +168,19 @@ pub struct Refreshed {
   /// What the agent would deploy, for a Server that only takes signed
   /// deploys.
   pub signed: Option<anyhow::Result<SignedStack>>,
+  /// `None` if the agent can't be reached to say.
+  pub takes_only_signed: Option<bool>,
   /// Where the files were read from. Either can have changed since.
   pub stack: Stack,
   pub repo: Option<Repo>,
 }
 
 /// Pull the stack repo into Core's cache, read the stack directory,
-/// and store the latest files / units / commit on the Stack.
+/// and store the latest files / units / commit on the Stack. `asked` is what
+/// `ask_signed_deploys` just said, if it was asked.
 pub async fn refresh_stack_cache(
   stack: &Stack,
+  asked: Option<bool>,
 ) -> anyhow::Result<Refreshed> {
   let lock = refresh_locks().get_or_insert_default(&stack.id).await;
   let _lock = lock.lock().await;
@@ -196,6 +200,7 @@ pub async fn refresh_stack_cache(
     return Ok(Refreshed {
       latest: Default::default(),
       signed: None,
+      takes_only_signed: asked,
       stack,
       repo,
     });
@@ -204,15 +209,17 @@ pub async fn refresh_stack_cache(
   let mut contents =
     get_repo_stack_contents(&stack, repo.as_ref()).await?;
 
-  let mut takes_only_signed = signed_deploys(&stack).await;
-  // Not by an answer from before the agent restarted: that would drop what
-  // the Stack waits for.
-  if takes_only_signed == Some(false)
-    && (stack.info.awaiting_signature.is_some()
-      || stack.info.signed_hash.is_some())
-  {
-    takes_only_signed = ask_signed_deploys(&stack).await;
-  }
+  let waits = stack.info.awaiting_signature.is_some()
+    || stack.info.signed_hash.is_some();
+  let takes_only_signed = match asked {
+    Some(_) => asked,
+    None => match signed_deploys(&stack).await {
+      // Not by an answer from before the agent restarted: that would drop
+      // what the Stack waits for.
+      Some(false) if waits => ask_signed_deploys(&stack).await,
+      cached => cached,
+    },
+  };
   let (waiting, signed) = match takes_only_signed {
     // Keep what is stored until the agent says.
     None => (None, None),
@@ -240,7 +247,11 @@ pub async fn refresh_stack_cache(
         let signed = get_signed_stack(&stack, &contents).await?;
         // A deploy may have ended since the Stack was read above.
         let stack = resource::get::<Stack>(&stack.id).await?;
-        let waiting = check_waiting(&stack, &contents, &signed).await;
+        let waiting = check_waiting(
+          &contents,
+          &signed,
+          stack.info.deployed_files_hash.as_ref(),
+        );
         Ok((waiting, signed))
       }
       .await;
@@ -270,6 +281,7 @@ pub async fn refresh_stack_cache(
   Ok(Refreshed {
     latest: contents,
     signed,
+    takes_only_signed,
     stack,
     repo,
   })
