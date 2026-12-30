@@ -113,7 +113,7 @@ function AwaitingSignature({ id }: { id: string }) {
               This host only deploys signed commits, and the latest files are
               not signed. Sign them in a clone of the repo:
             </Text>
-            <CopyText content={`quomodo-sign ${sign}`} />
+            <CopyText content={`quomodo-sign ${sign}`} w="auto" />
           </Stack>
         </HoverCard.Dropdown>
       </HoverCard>
