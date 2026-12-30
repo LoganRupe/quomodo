@@ -1509,6 +1509,8 @@ export interface ServerInfo {
 	 * Empty for a root agent.
 	 */
 	rootless_user?: string;
+	/** Whether the agent last reported that it only takes signed deploys. */
+	signed_deploys?: boolean;
 }
 
 export type Server = Resource<ServerConfig, ServerInfo>;
@@ -1700,6 +1702,12 @@ export interface StackInfo {
 	 * them. This is updated whenever the stack cache refreshes.
 	 */
 	awaiting_signature?: string;
+	/**
+	 * Short hash of the signed commit while it is not the deployed one, on
+	 * a Server that only takes signed deploys. It can be an older commit
+	 * than the latest. This is updated whenever the stack cache refreshes.
+	 */
+	signed_hash?: string;
 }
 
 /**

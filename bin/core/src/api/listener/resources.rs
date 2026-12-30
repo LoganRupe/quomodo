@@ -22,13 +22,10 @@ use crate::{
   },
   helpers::update::init_execution_update,
   resource,
-  stack::signed::takes_only_signed,
+  stack::signed::{get_signed_commit, takes_only_signed},
 };
 
-use super::{
-  ANY_BRANCH, ListenerLockCache, coalesce::Coalescer, is_signature,
-  stack_in_tag,
-};
+use super::{ANY_BRANCH, ListenerLockCache, coalesce::Coalescer};
 
 /// Coalesces webhook runs per resource and execution, so a burst of
 /// pushes gives at most one run in progress and one pending rather
@@ -278,12 +275,23 @@ pub async fn handle_stack_webhook_inner<
       .branch
   };
 
-  // On a Server that only takes signed deploys, a signature for this Stack
-  // is what lets it deploy. The Server checks it when it does.
-  let signs_this =
-    B::extract_branch(&body)?.as_deref().and_then(stack_in_tag)
-      == Some(stack.name.as_str())
-      && takes_only_signed(&stack).await;
+  // On a Server that only takes signed deploys, the signature its agent
+  // goes by for this Stack is what lets it deploy.
+  let signs_this = match B::extract_ref(&body)? {
+    Some(pushed)
+      if pushed.starts_with("refs/tags/quomodo/")
+        && pushed.contains(&format!("/{}/", stack.name))
+        && !B::is_deletion(&body)?
+        && takes_only_signed(&stack).await =>
+    {
+      get_signed_commit(&stack)
+        .await
+        .context("Failed to check a pushed signature")?
+        .tag
+        .is_some_and(|tag| pushed == format!("refs/tags/{tag}"))
+    }
+    _ => false,
+  };
   if !signs_this && !B::branch_matches(&body, &branch)? {
     return Ok(());
   }
@@ -437,7 +445,6 @@ pub async fn handle_procedure_webhook<B: super::ExtractBranch>(
 
   if target_branch != ANY_BRANCH
     && !B::branch_matches(&body, target_branch)?
-    && !is_signature::<B>(&body).await
   {
     return Ok(());
   }
@@ -497,13 +504,6 @@ pub async fn handle_action_webhook<B: super::ExtractBranch>(
   let lock = action_locks().get_or_insert_default(&action.id).await;
   let _lock = lock.lock().await;
 
-  let target_branch = if target_branch != ANY_BRANCH
-    && is_signature::<B>(&body).await
-  {
-    ANY_BRANCH
-  } else {
-    target_branch
-  };
   let Some(args) = action_webhook_args::<B>(&body, target_branch)?
   else {
     return Ok(());
@@ -589,25 +589,28 @@ mod tests {
     assert!(B::branch_matches(push, "main").unwrap());
     assert!(!B::branch_matches(push, "other").unwrap());
 
-    // By itself, what quomodo-sign pushes matches no branch.
+    // What quomodo-sign pushes is no push to a branch.
     let signed =
       r#"{"ref":"refs/tags/quomodo/web-01/app/20260101T000000Z"}"#;
     assert!(
       action_webhook_args::<B>(signed, "main").unwrap().is_none()
     );
     assert!(!B::branch_matches(signed, "main").unwrap());
-    let branch = B::extract_branch(signed).unwrap().unwrap();
-    assert_eq!(stack_in_tag(&branch), Some("app"));
-    for other in [
-      "main",
-      "quomodo/web-01/app/20260101T000000Z",
-      "refs/tags/v1",
-      "refs/tags/quomodo/web-01/app",
-      "refs/tags/quomodo/web-01/app/latest",
-      "refs/tags/quomodo/web-01/app/20260101T000000Z/x",
-    ] {
-      assert_eq!(stack_in_tag(other), None, "{other}");
-    }
+    assert_eq!(
+      B::extract_ref(signed).unwrap().unwrap(),
+      "refs/tags/quomodo/web-01/app/20260101T000000Z"
+    );
+    assert!(!B::is_deletion(signed).unwrap());
+    let deleted = r#"{"ref":"refs/tags/quomodo/web-01/app/20260101T000000Z","before":"1d","after":"0000000000000000000000000000000000000000"}"#;
+    assert!(B::is_deletion(deleted).unwrap());
+    // Nor is a branch named like one a signature.
+    let branch = r#"{"ref":"refs/heads/refs/tags/quomodo/web-01/app/20260101T000000Z"}"#;
+    assert!(
+      B::extract_ref(branch)
+        .unwrap()
+        .unwrap()
+        .starts_with("refs/heads/")
+    );
 
     for invalid in ["{", r#"{"ref":42}"#, r#"{"ref":[]}"#] {
       assert!(action_webhook_args::<B>(invalid, ANY_BRANCH).is_err());

@@ -160,6 +160,11 @@ pub struct StackInfo {
   /// them. This is updated whenever the stack cache refreshes.
   #[serde(default)]
   pub awaiting_signature: Option<String>,
+  /// Short hash of the signed commit while it is not the deployed one, on
+  /// a Server that only takes signed deploys. It can be an older commit
+  /// than the latest. This is updated whenever the stack cache refreshes.
+  #[serde(default)]
+  pub signed_hash: Option<String>,
 }
 
 #[typeshare(serialized_as = "Partial<StackConfig>")]

@@ -26,17 +26,19 @@ use komodo_client::{
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::write::WriteArgs,
+  api::write::{WriteArgs, refresh_stack_cache},
   helpers::{
     all_resources::AllResourcesById, query::get_id_to_tags,
     update::update_update,
   },
   permission::get_check_permissions,
+  stack::signed::takes_only_signed,
   state::{action_states, db_client},
   sync::{
     ResourceSyncTrait,
     deploy::{
-      SyncDeployParams, build_deploy_cache, deploy_from_cache,
+      SyncDeployParams, build_deploy_cache, config_changed,
+      deploy_from_cache,
     },
     execute::{ExecuteResourceSync, get_updates_for_execution},
     remote::RemoteResources,
@@ -165,7 +167,7 @@ impl Resolve<ExecuteArgs> for RunSync {
         .collect::<Vec<_>>()
     });
 
-    let stacks_by_name = all_resources
+    let mut stacks_by_name = all_resources
       .stacks
       .values()
       .filter(|stack| {
@@ -203,6 +205,35 @@ impl Resolve<ExecuteArgs> for RunSync {
       })
       .cloned()
       .collect::<Vec<_>>();
+
+    // Signing is the last step before a deploy, so don't go by what the
+    // last refresh saw. Nor by a signature the host no longer asks for.
+    for toml in toml_stacks.iter().filter(|stack| stack.deploy) {
+      let Some(stack) = stacks_by_name.get_mut(&toml.name) else {
+        continue;
+      };
+      if stack.info.awaiting_signature.is_none()
+        && stack.info.signed_hash.is_none()
+        && !takes_only_signed(stack).await
+      {
+        continue;
+      }
+      // What waits is about to change with the config. The deploy asks.
+      if config_changed(toml, stack)? {
+        stack.info.awaiting_signature = None;
+        stack.info.signed_hash = None;
+        continue;
+      }
+      if let Err(e) | Ok((_, Some(Err(e)))) =
+        refresh_stack_cache(stack).await
+      {
+        update.push_error_log(
+          &format!("Check the signature of Stack {}", stack.name),
+          format_serror(&e.into()),
+        );
+      }
+      *stack = crate::resource::get::<Stack>(&stack.id).await?;
+    }
 
     let deploy_cache = build_deploy_cache(SyncDeployParams {
       stacks: &toml_stacks,

@@ -286,13 +286,15 @@ pub async fn update_server_public_key(
   Ok(())
 }
 
-/// Records where an agent last reported running: its hostname and
-/// rootless user. A disconnected agent then still shows under its host
-/// in the UI.
+/// Records where an agent last reported running, its hostname and
+/// rootless user, and whether it only takes signed deploys. A disconnected
+/// agent then still shows under its host in the UI, and its Stacks still
+/// wait for signatures.
 pub async fn update_server_host_info(
   server_id: &str,
   host_name: &str,
   rootless_user: &str,
+  signed_deploys: bool,
 ) -> anyhow::Result<()> {
   db_client()
     .servers
@@ -301,6 +303,7 @@ pub async fn update_server_host_info(
       doc! { "$set": {
         "info.host_name": host_name,
         "info.rootless_user": rootless_user,
+        "info.signed_deploys": signed_deploys,
       } },
     )
     .await

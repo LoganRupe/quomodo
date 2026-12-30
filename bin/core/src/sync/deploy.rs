@@ -197,6 +197,31 @@ pub async fn build_deploy_cache(
   )
 }
 
+/// Whether the toml changes a config field that affects what gets installed.
+pub fn config_changed(
+  toml: &ResourceToml<PartialStackConfig>,
+  original: &Stack,
+) -> anyhow::Result<bool> {
+  // Merge toml resource config (partial) onto default resource config.
+  let config: StackConfig = toml.config.clone().into();
+  let config: PartialStackConfig = config.into();
+
+  let mut diff = Stack::get_diff(original.config.clone(), config)?;
+
+  Stack::validate_diff(&mut diff);
+  Ok(
+    diff.server_id.is_some()
+      || diff.run_directory.is_some()
+      || diff.skip_secret_interp.is_some()
+      || diff.secrets_collection.is_some()
+      || diff.linked_repo.is_some()
+      || diff.repo.is_some()
+      || diff.branch.is_some()
+      || diff.commit.is_some()
+      || diff.clone_path.is_some(),
+  )
+}
+
 type BuildRes<'a> = std::pin::Pin<
   Box<
     dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a,
@@ -261,6 +286,18 @@ fn build_cache_for_stack<'a>(
         return Ok(());
       }
       StackState::Running => {
+        // It need not be the latest: signing an older commit goes back.
+        if let Some(commit) = &original.info.signed_hash {
+          cache.insert(
+            target,
+            Some((
+              format!("signed commit {commit} is not deployed"),
+              after,
+            )),
+          );
+          return Ok(());
+        }
+
         // See if any remote contents don't match deployed contents
         if let (Some(deployed_contents), Some(remote_contents)) = (
           &original.info.deployed_contents,
@@ -310,24 +347,7 @@ fn build_cache_for_stack<'a>(
           }
         }
 
-        // Merge toml resource config (partial) onto default resource config.
-        let config: StackConfig = stack.config.clone().into();
-        let config: PartialStackConfig = config.into();
-
-        let mut diff =
-          Stack::get_diff(original.config.clone(), config)?;
-
-        Stack::validate_diff(&mut diff);
-        // Only config fields that affect what gets installed.
-        let changed = diff.server_id.is_some()
-          || diff.run_directory.is_some()
-          || diff.skip_secret_interp.is_some()
-          || diff.secrets_collection.is_some()
-          || diff.linked_repo.is_some()
-          || diff.repo.is_some()
-          || diff.branch.is_some()
-          || diff.commit.is_some()
-          || diff.clone_path.is_some();
+        let changed = config_changed(stack, original)?;
         if changed {
           cache.insert(
             target,
@@ -423,6 +443,36 @@ mod tests {
   use super::*;
   use crate::state::{CachedStackStatus, History};
 
+  /// Whether a sync with `deploy = true` on the Stack deploys it.
+  async fn runs_a_deploy(stack: Stack, state: StackState) -> bool {
+    let status = History {
+      curr: CachedStackStatus {
+        state,
+        ..Default::default()
+      },
+      prev: None,
+    };
+    stack_status_cache()
+      .insert(stack.id.clone(), status.into())
+      .await;
+    let toml = ResourceToml {
+      name: stack.name.clone(),
+      description: String::new(),
+      template: false,
+      tags: Vec::new(),
+      deploy: true,
+      after: Vec::new(),
+      config: Default::default(),
+    };
+    !build_deploy_cache(SyncDeployParams {
+      stacks: &[toml],
+      stack_map: &HashMap::from([(stack.name.clone(), stack)]),
+    })
+    .await
+    .unwrap()
+    .is_empty()
+  }
+
   #[tokio::test]
   async fn leaves_a_stack_that_waits_for_a_signature() {
     let files = |contents: &str| {
@@ -444,32 +494,7 @@ mod tests {
       }
       stack.info.awaiting_signature =
         awaiting.then(|| String::from("web-01/app=app"));
-      let status = History {
-        curr: CachedStackStatus {
-          state,
-          ..Default::default()
-        },
-        prev: None,
-      };
-      stack_status_cache()
-        .insert(stack.id.clone(), status.into())
-        .await;
-      let toml = ResourceToml {
-        name: stack.name.clone(),
-        description: String::new(),
-        template: false,
-        tags: Vec::new(),
-        deploy: true,
-        after: Vec::new(),
-        config: Default::default(),
-      };
-      !build_deploy_cache(SyncDeployParams {
-        stacks: &[toml],
-        stack_map: &HashMap::from([(stack.name.clone(), stack)]),
-      })
-      .await
-      .unwrap()
-      .is_empty()
+      runs_a_deploy(stack, state).await
     };
     use StackState::*;
     for (deployed, state) in
@@ -481,5 +506,27 @@ mod tests {
     assert!(!deploys(false, true, Down).await);
     // The signed commit it had can still bring it back up.
     assert!(deploys(true, true, Unhealthy).await);
+  }
+
+  #[tokio::test]
+  async fn deploys_a_signed_commit_older_than_what_runs() {
+    let deploys = async |signed_hash: Option<&str>| {
+      let mut stack = Stack {
+        id: Uuid::new_v4().to_string(),
+        name: String::from("app"),
+        ..Default::default()
+      };
+      let latest = Some(vec![FileContents {
+        path: String::from("web.container"),
+        contents: String::from("new"),
+      }]);
+      stack.info.remote_contents = latest.clone();
+      stack.info.deployed_contents = latest;
+      stack.info.deployed_units = Some(Vec::new());
+      stack.info.signed_hash = signed_hash.map(str::to_string);
+      runs_a_deploy(stack, StackState::Running).await
+    };
+    assert!(!deploys(None).await);
+    assert!(deploys(Some("abc1234")).await);
   }
 }

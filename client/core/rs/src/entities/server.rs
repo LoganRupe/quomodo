@@ -109,6 +109,9 @@ pub struct ServerInfo {
   /// Empty for a root agent.
   #[serde(default)]
   pub rootless_user: String,
+  /// Whether the agent last reported that it only takes signed deploys.
+  #[serde(default)]
+  pub signed_deploys: bool,
 }
 
 #[typeshare(serialized_as = "Partial<ServerConfig>")]

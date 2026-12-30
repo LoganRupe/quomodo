@@ -27,7 +27,10 @@ pub struct RemoteStackContents {
   pub errors: Vec<FileContents>,
   /// The quadlet units parsed from `files`.
   pub units: Vec<QuadletUnit>,
+  /// Short, for showing. Git could take it for a tag of that name.
   pub hash: Option<String>,
+  /// The full hash.
+  pub commit: Option<String>,
   pub message: Option<String>,
   /// Core's clone, for reading the files as of another commit.
   pub clone: PathBuf,
@@ -70,15 +73,17 @@ pub async fn get_repo_stack_contents(
 
   let _lock = git::lock_path(&repo_path).await;
   // Another pull may have moved the clone on before the lock was ours.
-  let contents = read_checkout(stack, &repo_path).await;
+  let contents =
+    read_checkout(stack, &repo_path, quadlet::read_stack_dir).await;
   Ok(RemoteStackContents {
     clone: repo_path,
     ..contents
   })
 }
 
-/// Read the Stack's files as of `commit` in Core's clone. The clone may
-/// be behind, but not missing.
+/// Read the Stack's files as of `commit` in Core's clone, by the rules an
+/// agent that only takes signed deploys reads them with. The clone may be
+/// behind, but not missing.
 pub async fn get_repo_stack_contents_at(
   stack: &Stack,
   clone: &Path,
@@ -90,14 +95,15 @@ pub async fn get_repo_stack_contents_at(
   {
     return Err(anyhow!("'{commit}' is not a commit hash"));
   }
-  let git = async |args: &str| {
+  let git_in = async |dir: &Path, args: &str| {
     run_standard_command(
       &format!("git {args}"),
-      CommandOptions::default().path(clone),
+      CommandOptions::default().path(dir),
     )
     .await
     .success()
   };
+  let git = async |args: &str| git_in(clone, args).await;
   let _lock = git::lock_path(clone).await;
   let exists = format!("cat-file -e {commit}^{{commit}}");
   // Signed for a branch Core doesn't follow, or a rewritten one.
@@ -107,34 +113,51 @@ pub async fn get_repo_stack_contents_at(
       return Err(anyhow!("Commit {commit} is not in the repo"));
     }
   }
+  // Borrows the clone's objects. A worktree of the clone would read its
+  // .git/info/attributes, which the clone's own checkout goes by too.
   let dir = std::env::temp_dir()
     .join(format!("quomodo-{}", uuid::Uuid::new_v4()));
-  let checkout = dir.display();
-  let contents = if git(&format!(
-    "worktree add --detach --force {checkout} {commit}"
+  let checked_out = git(&format!(
+    "clone --shared --no-checkout --no-tags --template= . {}",
+    dir.display()
   ))
   .await
-  {
-    Ok(read_checkout(stack, &dir).await)
+    && git::ignore_attributes(&dir).await.is_ok()
+    && git_in(
+      &dir,
+      &format!(
+        "checkout --detach --force --no-recurse-submodules {commit}"
+      ),
+    )
+    .await;
+  let contents = if checked_out {
+    Ok(RemoteStackContents {
+      clone: clone.to_path_buf(),
+      ..read_checkout(stack, &dir, quadlet::read_signed_dir).await
+    })
   } else {
     Err(anyhow!("Failed to check out commit {commit}"))
   };
-  if !git(&format!("worktree remove --force {checkout}")).await {
-    let _ = tokio::fs::remove_dir_all(&dir).await;
-    git("worktree prune").await;
-  }
+  let _ = tokio::fs::remove_dir_all(&dir).await;
   contents
 }
 
 async fn read_checkout(
   stack: &Stack,
   repo_path: &Path,
+  read_dir: fn(&Path, &Path) -> anyhow::Result<quadlet::StackDir>,
 ) -> RemoteStackContents {
   let (hash, message) = git::get_commit_hash_info(repo_path)
     .await
     .map(|latest| (latest.hash, latest.message))
     .ok()
     .unzip();
+  let head = run_standard_command(
+    "git rev-parse HEAD",
+    CommandOptions::default().path(repo_path),
+  )
+  .await;
+  let commit = head.success().then(|| head.stdout.trim().to_string());
   let quadlet::StackDir {
     files,
     blobs,
@@ -145,7 +168,7 @@ async fn read_checkout(
     repo_path,
     &stack.config.run_directory,
   )
-  .and_then(|dir| quadlet::read_stack_dir(repo_path, &dir))
+  .and_then(|dir| read_dir(repo_path, &dir))
   {
     Ok(res) => res,
     Err(e) => {
@@ -155,6 +178,7 @@ async fn read_checkout(
           contents: format_serror(&e.into()),
         }],
         hash,
+        commit,
         message,
         ..Default::default()
       };
@@ -169,6 +193,7 @@ async fn read_checkout(
     errors,
     units,
     hash,
+    commit,
     message,
     clone: PathBuf::new(),
   }
@@ -264,14 +289,80 @@ mod tests {
       let e = read(bad).await.unwrap_err();
       assert!(format!("{e}").contains("not a commit hash"));
     }
+    // A tag can have a short hash as its name.
+    git(&clone, &format!("tag {} {}", &commits[1][..7], commits[0]))
+      .await;
+    let latest =
+      get_repo_stack_contents_at(&stack, &clone, &commits[1])
+        .await
+        .unwrap();
+    assert_eq!(latest.commit.as_ref(), Some(&commits[1]));
+    assert_eq!(read(&commits[1][..7]).await.unwrap(), "v2");
     // The clone is left as it was.
     assert_eq!(
       std::fs::read_to_string(clone.join("app/web.container"))
         .unwrap(),
       "v2"
     );
-    let worktrees = git(&clone, "worktree list").await;
-    assert_eq!(worktrees.lines().count(), 1, "{worktrees}");
+    std::fs::remove_dir_all(&dir).unwrap();
+  }
+
+  /// As `checks_out_the_signed_bytes` in the agent's tests: a secret in a
+  /// file only one of them reads would stop the deploy, or be sent for
+  /// nothing.
+  #[tokio::test]
+  async fn reads_a_commit_as_the_agent_does() {
+    let dir = std::env::temp_dir()
+      .join(format!("as-agent-{}", uuid::Uuid::new_v4()));
+    let app = dir.join("app");
+    std::fs::create_dir_all(&app).unwrap();
+    git(&dir, "init -q -b main").await;
+    for (path, contents) in [
+      ("app/web.container", "a\n$Id$\n"),
+      ("app/main.cf", "[[SECRET]]\n"),
+      ("app/big.lfs", "pointer\n"),
+      ("shared.txt", "shared\n"),
+    ] {
+      std::fs::write(dir.join(path), contents).unwrap();
+    }
+    for (to, name) in [
+      ("../shared.txt", "shared"),
+      ("../.git/../shared.txt", "through-git"),
+    ] {
+      std::os::unix::fs::symlink(to, app.join(name)).unwrap();
+    }
+    git(&dir, "add -A").await;
+    // Added last, so the files above are stored as written.
+    std::fs::write(
+      dir.join(".gitattributes"),
+      "*.container text eol=crlf ident\n*.cf working-tree-encoding=UTF-16\n*.lfs filter=lfs\n",
+    )
+    .unwrap();
+    git(&dir, "add .gitattributes").await;
+    git(&dir, "commit -q -m x").await;
+    let commit = git(&dir, "rev-parse HEAD").await;
+
+    let mut stack = Stack::default();
+    stack.config.run_directory = String::from("app");
+    let read = get_repo_stack_contents_at(&stack, &dir, &commit)
+      .await
+      .unwrap();
+    let files = read
+      .files
+      .iter()
+      .map(|f| (f.path.as_str(), f.contents.as_str()))
+      .collect::<Vec<_>>();
+    assert_eq!(
+      files,
+      vec![
+        ("big.lfs", "pointer\n"),
+        ("main.cf", "[[SECRET]]\n"),
+        ("shared", "shared\n"),
+        ("web.container", "a\n$Id$\n"),
+      ]
+    );
+    assert!(read.blobs.is_empty());
+    assert_eq!(read.clone, dir);
     std::fs::remove_dir_all(&dir).unwrap();
   }
 }

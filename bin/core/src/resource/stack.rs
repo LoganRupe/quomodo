@@ -2,29 +2,25 @@ use anyhow::{Context, anyhow};
 use database::mungos::mongodb::Collection;
 use formatting::format_serror;
 use indexmap::IndexSet;
-use komodo_client::{
-  api::write::RefreshStackCache,
-  entities::{
-    Operation, ResourceTarget, ResourceTargetVariant,
-    permission::{PermissionLevel, SpecificPermission},
-    repo::Repo,
-    resource::Resource,
-    server::Server,
-    stack::{
-      PartialStackConfig, Stack, StackConfig, StackConfigDiff,
-      StackInfo, StackListItem, StackListItemInfo,
-      StackQuerySpecifics, StackState,
-    },
-    to_docker_compatible_name,
-    update::Update,
-    user::{User, stack_user},
+use komodo_client::entities::{
+  Operation, ResourceTarget, ResourceTargetVariant,
+  permission::{PermissionLevel, SpecificPermission},
+  repo::Repo,
+  resource::Resource,
+  server::Server,
+  stack::{
+    PartialStackConfig, Stack, StackConfig, StackConfigDiff,
+    StackInfo, StackListItem, StackListItemInfo, StackQuerySpecifics,
+    StackState,
   },
+  to_docker_compatible_name,
+  update::Update,
+  user::User,
 };
-use mogh_resolver::Resolve;
 use periphery_client::api::quadlet::DestroyStack;
 
 use crate::{
-  api::write::WriteArgs,
+  api::write::refresh_stack_cache,
   config::core_config,
   helpers::{
     periphery_client,
@@ -32,7 +28,7 @@ use crate::{
     repo_link,
   },
   monitor::refresh_server_cache,
-  stack::{stack_server, units_of_stack},
+  stack::{signed::takes_only_signed, stack_server, units_of_stack},
   state::{
     action_states, all_resources_cache, db_client, stack_status_cache,
   },
@@ -218,25 +214,33 @@ impl super::KomodoResource for Stack {
     created: &Resource<Self::Config, Self::Info>,
     update: &mut Update,
   ) -> anyhow::Result<()> {
-    if let Err(e) = (RefreshStackCache {
-      stack: created.name.clone(),
-    })
-    .resolve(&WriteArgs {
-      user: stack_user().to_owned(),
-    })
-    .await
-    {
-      update.push_error_log(
-        "Refresh stack cache",
-        format_serror(&e.error.context("The stack cache has failed to refresh. This may be due to a misconfiguration of the Stack").into())
-      );
+    let signed = match refresh_stack_cache(created).await {
+      Ok((_, signed)) => signed,
+      Err(e) => {
+        update.push_error_log(
+          "Refresh stack cache",
+          format_serror(&e.context("The stack cache has failed to refresh. This may be due to a misconfiguration of the Stack").into())
+        );
+        None
+      }
     };
     // A stack that references a secret must name its collection.
     // Checked here so a Resource Sync fails on the Stack, not the deploy.
+    // Of the files that would deploy: while nothing is signed there are
+    // none, and a Stack that waits for a signature is no failure.
     if !created.config.skip_secret_interp
       && created.config.secrets_collection.is_empty()
-      && let Ok(fresh) = super::get::<Stack>(&created.id).await
-      && let Some(files) = fresh.info.remote_contents.as_ref()
+      && let Some(files) = if takes_only_signed(created).await {
+        signed
+          .and_then(Result::ok)
+          .and_then(|signed| signed.contents)
+          .map(|contents| contents.files)
+      } else {
+        super::get::<Stack>(&created.id)
+          .await
+          .ok()
+          .and_then(|fresh| fresh.info.remote_contents)
+      }
     {
       let mut names = files
         .iter()
