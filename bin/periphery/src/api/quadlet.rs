@@ -69,7 +69,8 @@ impl Resolve<crate::api::Args> for DeployStack {
     )
     .await
     {
-      Ok(pulled) => pulled,
+      Ok(Some(pulled)) => pulled,
+      Ok(None) => return Ok(res),
       Err(e) => {
         res.logs.push(Log::error(
           "Pull Stack Repo",
@@ -392,7 +393,8 @@ impl Resolve<crate::api::Args> for PullStack {
     )
     .await
     {
-      Ok(pulled) => pulled,
+      Ok(Some(pulled)) => pulled,
+      Ok(None) => return Ok(res),
       Err(e) => {
         res.logs.push(Log::error(
           "Pull Stack Repo",

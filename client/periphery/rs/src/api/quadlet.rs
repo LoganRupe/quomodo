@@ -69,6 +69,27 @@ pub struct DeployStackResponse {
 
 //
 
+/// Ask an agent with signed deploys on which commit it would deploy. An
+/// error when the newest signed tag is refused.
+#[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
+#[response(SignedCommit)]
+#[error(anyhow::Error)]
+pub struct GetSignedCommit {
+  pub stack: Stack,
+  pub repo: Option<Repo>,
+  pub git_token: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SignedCommit {
+  /// The full hash, or None while nothing is signed for this Stack.
+  pub commit: Option<String>,
+  /// What to give `quomodo-sign` to sign this Stack on this host.
+  pub sign: String,
+}
+
+//
+
 /// `podman pull` the images of the stack's container units.
 #[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
 #[response(PullStackResponse)]

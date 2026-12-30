@@ -434,6 +434,9 @@ pub struct PeripheryInformation {
   /// The user the agent runs as.
   #[serde(default)]
   pub user: String,
+  /// Whether the agent only deploys commits signed for its host.
+  #[serde(default)]
+  pub signed_deploys: bool,
 }
 
 /// Current pending actions on the server.

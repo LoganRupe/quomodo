@@ -32,7 +32,7 @@ fn pull_cache() -> &'static TimeoutCache<PathBuf, PullResult> {
 /// Holds off every pull and clone of `path` until the guard is dropped.
 /// Core reads a clone under this, so a checkout can't swap a directory
 /// for a symlink between the path check and the read.
-pub async fn lock_path(path: &Path) -> impl Send + use<> {
+pub async fn lock_path(path: &Path) -> impl Send + Sync + use<> {
   pull_cache()
     .get_lock(path.components().collect())
     .await

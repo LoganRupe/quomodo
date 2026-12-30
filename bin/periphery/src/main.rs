@@ -22,6 +22,7 @@ mod host;
 mod podman;
 mod prune;
 mod quadlet;
+mod signed;
 mod state;
 mod stats;
 mod systemd;
@@ -71,6 +72,8 @@ async fn app() -> anyhow::Result<()> {
         }
       }
     }
+
+    signed::startup();
 
     match podman::version().await {
       Ok(version) => info!("podman {version}"),

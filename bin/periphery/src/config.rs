@@ -95,6 +95,9 @@ pub fn periphery_config() -> &'static PeripheryConfig {
         .periphery_root_directory
         .unwrap_or(config.root_directory),
       repo_dir: env.periphery_repo_dir.or(config.repo_dir),
+      signed_deploys: env
+        .periphery_signed_deploys
+        .or(config.signed_deploys),
       quadlet_dir: env
         .periphery_quadlet_dir
         .unwrap_or(config.quadlet_dir),

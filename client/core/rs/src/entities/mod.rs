@@ -515,6 +515,19 @@ pub struct RepoExecutionArgs {
   pub default_folder: DefaultRepoFolder,
 }
 
+/// `user:token` as it goes in a url, from a git token which may hold its
+/// own username.
+pub fn url_credentials(access_token: &str) -> String {
+  let (username, token) = access_token
+    .split_once(':')
+    .unwrap_or(("token", access_token));
+  format!(
+    "{}:{}",
+    urlencoding::encode(username.trim()),
+    urlencoding::encode(token.trim())
+  )
+}
+
 impl RepoExecutionArgs {
   pub fn path(&self, root_repo_dir: &Path) -> PathBuf {
     match &self.destination {
@@ -531,19 +544,9 @@ impl RepoExecutionArgs {
     &self,
     access_token: Option<&str>,
   ) -> anyhow::Result<String> {
-    let access_token_at = match access_token {
-      Some(token) => match token.split_once(':') {
-        Some((username, token)) => format!(
-          "{}:{}@",
-          urlencoding::encode(username.trim()),
-          urlencoding::encode(token.trim())
-        ),
-        None => {
-          format!("token:{}@", urlencoding::encode(token.trim()))
-        }
-      },
-      None => String::new(),
-    };
+    let access_token_at = access_token
+      .map(|token| format!("{}@", url_credentials(token)))
+      .unwrap_or_default();
     let protocol = if self.https { "https" } else { "http" };
     let repo = self
       .repo

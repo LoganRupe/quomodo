@@ -1,0 +1,987 @@
+use std::{
+  io::{Read as _, Write as _},
+  os::unix::fs::{MetadataExt as _, PermissionsExt as _},
+  process::{Command, Stdio},
+  sync::Arc,
+};
+
+use aws_lc_rs::{
+  digest::{SHA256, SHA512, digest},
+  rand::SystemRandom,
+  signature::{
+    ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, Ed25519KeyPair,
+    KeyPair as _,
+  },
+};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use chrono::{DateTime, TimeDelta, Utc};
+use komodo_client::entities::{
+  SystemCommand,
+  stack::{Stack, StackConfig},
+};
+
+use super::{
+  policy::normal_directory,
+  signature::{Signer, verify},
+  *,
+};
+
+// ============
+//  SIGNATURES
+// ============
+
+/// Made with `ssh-keygen -Y sign`, over "hello\n".
+const OPENSSH_KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPwCApp/R7HxYF/cct1hLtBKt66ic1reDLcxjf7ouQtU throwaway";
+const OPENSSH_SIGNATURE: &str = "-----BEGIN SSH SIGNATURE-----
+U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg/AICmn9HsfFgX9xy3WEu0Eq3rq
+JzWt4MtzGN/ui5C1QAAAADZ2l0AAAAAAAAAAZzaGE1MTIAAABTAAAAC3NzaC1lZDI1NTE5
+AAAAQC1TBl2S05Fmvfupb1IfvNpT59Iz51jvHZFbf6MuEu11fR6++Bm0pAW21JQxQvvInf
+1GJZYwjUiocoeQDGvErQ0=
+-----END SSH SIGNATURE-----
+";
+/// The same key and message, signed as a file (`-n file`).
+const OPENSSH_FILE_SIGNATURE: &str = "-----BEGIN SSH SIGNATURE-----
+U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAg/AICmn9HsfFgX9xy3WEu0Eq3rq
+JzWt4MtzGN/ui5C1QAAAAEZmlsZQAAAAAAAAAGc2hhNTEyAAAAUwAAAAtzc2gtZWQyNTUx
+OQAAAEBLP7iv2z/3299gDG73OuUBTqu2QGnLYip3zk1IsGVztF3yH5c0DcnSNMQFPQCL/q
+Y3BbezVn6pGdy77k0zDTcP
+-----END SSH SIGNATURE-----
+";
+/// A software stand-in for a security key. `ssh-keygen -Y verify` accepts
+/// this one, and the same with the touch flag cleared.
+const OPENSSH_SK_KEY: &str = "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIGbrKVEulzSse1qnhLCkcXjnWN35nz5CvJzR1lMPBqmoAAAABHNzaDo=";
+const OPENSSH_SK_SIGNATURE: &str = "-----BEGIN SSH SIGNATURE-----
+U1NIU0lHAAAAAQAAAEoAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAAAgZuspUS
+6XNKx7WqeEsKRxeOdY3fmfPkK8nNHWUw8GqagAAAAEc3NoOgAAAANnaXQAAAAAAAAABnNo
+YTUxMgAAAGcAAAAac2stc3NoLWVkMjU1MTlAb3BlbnNzaC5jb20AAABAoSxLtqW2UmjWHl
+y+Fqcge6rqQWQ6vh2Hm6apFAIwk8Of68JFmEdcezPRgr/i1hRb3yfb2fbwPh+Gt/ADRyD/
+AwEAAAAH
+-----END SSH SIGNATURE-----
+";
+
+const APPLICATION: &[u8] = b"ssh:";
+const TOUCH: u8 = 1;
+const PIN: u8 = 4;
+
+fn string(bytes: &[u8]) -> Vec<u8> {
+  [&(bytes.len() as u32).to_be_bytes(), bytes].concat()
+}
+
+enum TestKey {
+  Ed25519(Ed25519KeyPair),
+  SkEd25519(Ed25519KeyPair),
+  SkEcdsa(EcdsaKeyPair),
+}
+
+impl TestKey {
+  fn ed25519() -> TestKey {
+    TestKey::Ed25519(Ed25519KeyPair::generate().unwrap())
+  }
+
+  fn sk_ed25519() -> TestKey {
+    TestKey::SkEd25519(Ed25519KeyPair::generate().unwrap())
+  }
+
+  fn sk_ecdsa() -> TestKey {
+    TestKey::SkEcdsa(
+      EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING)
+        .unwrap(),
+    )
+  }
+
+  fn kind(&self) -> &'static str {
+    match self {
+      TestKey::Ed25519(_) => "ssh-ed25519",
+      TestKey::SkEd25519(_) => "sk-ssh-ed25519@openssh.com",
+      TestKey::SkEcdsa(_) => "sk-ecdsa-sha2-nistp256@openssh.com",
+    }
+  }
+
+  fn blob(&self) -> Vec<u8> {
+    let kind = string(self.kind().as_bytes());
+    match self {
+      TestKey::Ed25519(key) => {
+        [kind, string(key.public_key().as_ref())].concat()
+      }
+      TestKey::SkEd25519(key) => {
+        [kind, string(key.public_key().as_ref()), string(APPLICATION)]
+          .concat()
+      }
+      TestKey::SkEcdsa(key) => [
+        kind,
+        string(b"nistp256"),
+        string(key.public_key().as_ref()),
+        string(APPLICATION),
+      ]
+      .concat(),
+    }
+  }
+
+  fn line(&self) -> String {
+    format!("{} {} test", self.kind(), STANDARD.encode(self.blob()))
+  }
+
+  fn signer(&self) -> Signer {
+    Signer::parse(&self.line()).unwrap()
+  }
+
+  fn sign(&self, message: &[u8], flags: u8) -> String {
+    let signed = [
+      b"SSHSIG".to_vec(),
+      string(b"git"),
+      string(b""),
+      string(b"sha512"),
+      string(digest(&SHA512, message).as_ref()),
+    ]
+    .concat();
+    let device = [
+      digest(&SHA256, APPLICATION).as_ref(),
+      &[flags],
+      &7u32.to_be_bytes(),
+      digest(&SHA256, &signed).as_ref(),
+    ]
+    .concat();
+    let tail = [vec![flags], 7u32.to_be_bytes().to_vec()].concat();
+    let value = match self {
+      TestKey::Ed25519(key) => string(key.sign(&signed).as_ref()),
+      TestKey::SkEd25519(key) => {
+        [string(key.sign(&device).as_ref()), tail].concat()
+      }
+      TestKey::SkEcdsa(key) => {
+        let fixed = key.sign(&SystemRandom::new(), &device).unwrap();
+        // SSH's mpint: no leading zeros, one added if the top bit is set.
+        let number = |half: &[u8]| {
+          let start =
+            half.iter().position(|b| *b != 0).unwrap_or(half.len());
+          let mut number = half[start..].to_vec();
+          if number.first().is_some_and(|b| b & 0x80 != 0) {
+            number.insert(0, 0);
+          }
+          string(&number)
+        };
+        let (r, s) = fixed.as_ref().split_at(32);
+        [string(&[number(r), number(s)].concat()), tail].concat()
+      }
+    };
+    let blob = [
+      b"SSHSIG".to_vec(),
+      1u32.to_be_bytes().to_vec(),
+      string(&self.blob()),
+      string(b"git"),
+      string(b""),
+      string(b"sha512"),
+      string(&[string(self.kind().as_bytes()), value].concat()),
+    ]
+    .concat();
+    format!(
+      "-----BEGIN SSH SIGNATURE-----\n{}\n-----END SSH SIGNATURE-----\n",
+      STANDARD.encode(blob)
+    )
+  }
+}
+
+/// The error of `res` as the user would see it.
+fn error<T>(res: anyhow::Result<T>) -> String {
+  match res {
+    Ok(_) => panic!("expected an error"),
+    Err(e) => format!("{e:#}"),
+  }
+}
+
+#[test]
+fn accepts_what_openssh_signs() {
+  let signers = [
+    Signer::parse(OPENSSH_KEY).unwrap(),
+    Signer::parse(OPENSSH_SK_KEY).unwrap(),
+  ];
+  let signer =
+    verify(OPENSSH_SIGNATURE, b"hello\n", &signers, false).unwrap();
+  assert_eq!(signer.fingerprint(), signers[0].fingerprint());
+  let signer =
+    verify(OPENSSH_SK_SIGNATURE, b"hello\n", &signers, false)
+      .unwrap();
+  assert_eq!(
+    signer.fingerprint(),
+    // As ssh-keygen printed it.
+    "SHA256:rjN6CchgA5W1CZZCYJx2psBfhinCGSapdSKUPNJ4JdQ"
+  );
+
+  // A signature over a file is not one over a git tag.
+  assert!(
+    error(verify(
+      OPENSSH_FILE_SIGNATURE,
+      b"hello\n",
+      &signers,
+      false
+    ))
+    .contains("not made by git")
+  );
+  for changed in [&b"hello"[..], b"hello\n\n", b""] {
+    assert!(
+      error(verify(OPENSSH_SIGNATURE, changed, &signers, false))
+        .contains("does not match")
+    );
+  }
+  assert!(
+    error(verify(
+      OPENSSH_SIGNATURE,
+      b"hello\n",
+      &signers[1..],
+      false
+    ))
+    .contains("not in this host's signers")
+  );
+}
+
+#[test]
+fn security_keys_must_be_touched() {
+  for key in [TestKey::sk_ed25519(), TestKey::sk_ecdsa()] {
+    let signers = [key.signer()];
+    // The numbers in an ECDSA signature vary in length.
+    for i in 0..40u8 {
+      verify(&key.sign(&[i], TOUCH), &[i], &signers, false).unwrap();
+    }
+    let check = |flags, require_pin| {
+      verify(&key.sign(b"x", flags), b"x", &signers, require_pin)
+        .map(|_| ())
+    };
+    check(TOUCH | PIN, true).unwrap();
+    for flags in [0, PIN] {
+      assert!(error(check(flags, false)).contains("not touched"));
+    }
+    assert!(error(check(TOUCH, true)).contains("PIN"));
+
+    // Setting the flag afterwards breaks the signature.
+    let armored = key.sign(b"x", 0);
+    let body = armored.lines().nth(1).unwrap();
+    let mut blob = STANDARD.decode(body).unwrap();
+    let flags = blob.len() - 5;
+    assert_eq!(blob[flags], 0);
+    blob[flags] = TOUCH;
+    let armored = armored.replace(body, &STANDARD.encode(blob));
+    assert!(
+      error(verify(&armored, b"x", &signers, false))
+        .contains("does not match")
+    );
+  }
+  // A key in a file has no PIN to check.
+  let key = TestKey::ed25519();
+  assert!(
+    error(verify(&key.sign(b"x", 0), b"x", &[key.signer()], true))
+      .contains("not a security key")
+  );
+}
+
+#[test]
+fn refuses_malformed_signatures_and_keys() {
+  let key = TestKey::sk_ecdsa();
+  let signers = [key.signer()];
+  let armored = key.sign(b"x", TOUCH);
+  let blob =
+    STANDARD.decode(armored.lines().nth(1).unwrap()).unwrap();
+  let wrap = |blob: &[u8]| {
+    format!(
+      "-----BEGIN SSH SIGNATURE-----\n{}\n-----END SSH SIGNATURE-----\n",
+      STANDARD.encode(blob)
+    )
+  };
+  verify(&wrap(&blob), b"x", &signers, false).unwrap();
+  for len in 0..blob.len() {
+    assert!(
+      verify(&wrap(&blob[..len]), b"x", &signers, false).is_err()
+    );
+  }
+  let longer = [blob.as_slice(), &[0]].concat();
+  assert!(verify(&wrap(&longer), b"x", &signers, false).is_err());
+  assert!(verify("", b"x", &signers, false).is_err());
+  assert!(
+    verify("-----BEGIN SSH SIGNATURE-----", b"x", &signers, false)
+      .is_err()
+  );
+
+  for line in [
+    "",
+    "ssh-ed25519",
+    "ssh-ed25519 !!!",
+    // The type in front is not the type inside.
+    &OPENSSH_KEY.replace("ssh-ed25519 ", "ssh-rsa "),
+    &OPENSSH_SK_KEY
+      .replace("sk-ssh-ed25519@openssh.com", "ssh-ed25519"),
+    "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAAAwEAAQ==",
+  ] {
+    assert!(Signer::parse(line).is_err(), "{line}");
+  }
+}
+
+// ========
+//  POLICY
+// ========
+
+/// A directory of its own, readable like /etc.
+fn test_dir(name: &str) -> PathBuf {
+  let dir = std::env::temp_dir()
+    .join(format!("signed-{name}-{}", uuid::Uuid::new_v4()));
+  std::fs::create_dir_all(&dir).unwrap();
+  chmod(&dir, 0o755);
+  dir.canonicalize().unwrap()
+}
+
+fn chmod(path: &Path, mode: u32) {
+  std::fs::set_permissions(
+    path,
+    std::fs::Permissions::from_mode(mode),
+  )
+  .unwrap();
+}
+
+fn policy_text(signers: &[&TestKey], repo: &str) -> String {
+  let signers = signers
+    .iter()
+    .map(|key| format!("{:?}", key.line()))
+    .collect::<Vec<_>>()
+    .join(", ");
+  format!(
+    "host = \"web-01\"\nsigners = [{signers}]\n[[stack]]\nname = \"app\"\nrepo = \"{repo}\"\nrun_directory = \"stacks/app\"\n"
+  )
+}
+
+fn load(contents: &str) -> anyhow::Result<Policy> {
+  let dir = test_dir("policy");
+  let path = dir.join("signed-deploys.toml");
+  std::fs::write(&path, contents).unwrap();
+  chmod(&path, 0o644);
+  let owner = path.metadata().unwrap().uid();
+  let res = Policy::load(&path, owner, &dir);
+  std::fs::remove_dir_all(&dir).unwrap();
+  res
+}
+
+const REPO: &str = "https://git.example.com/me/infra";
+
+fn stack() -> Stack {
+  Stack {
+    name: String::from("app"),
+    config: StackConfig {
+      git_provider: String::from("git.example.com"),
+      repo: String::from("me/infra"),
+      run_directory: String::from("stacks/app"),
+      ..Default::default()
+    },
+    ..Default::default()
+  }
+}
+
+#[test]
+fn policy_must_belong_to_its_owner() {
+  let dir = test_dir("owner");
+  let below = dir.join("quomodo");
+  std::fs::create_dir(&below).unwrap();
+  chmod(&below, 0o755);
+  let path = below.join("signed-deploys.toml");
+  std::fs::write(&path, policy_text(&[&TestKey::ed25519()], REPO))
+    .unwrap();
+  chmod(&path, 0o644);
+  let owner = path.metadata().unwrap().uid();
+  Policy::load(&path, owner, &dir).unwrap();
+
+  assert!(
+    error(Policy::load(&path, owner + 1, &dir))
+      .contains("must be owned by")
+  );
+  for (target, good) in [(&path, 0o644), (&below, 0o755)] {
+    for bad in [good | 0o020, good | 0o002] {
+      chmod(target, bad);
+      assert!(
+        error(Policy::load(&path, owner, &dir))
+          .contains("must not be writable")
+      );
+    }
+    chmod(target, good);
+  }
+  // A link is judged by where it leads.
+  let link = dir.join("link.toml");
+  std::os::unix::fs::symlink(&path, &link).unwrap();
+  Policy::load(&link, owner, &dir).unwrap();
+  chmod(&below, 0o777);
+  assert!(Policy::load(&link, owner, &dir).is_err());
+  assert!(
+    error(Policy::load(&dir.join("missing"), owner, &dir))
+      .contains("cannot be read")
+  );
+  std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn policy_refuses_mistakes() {
+  let key = TestKey::ed25519();
+  let good = policy_text(&[&key], REPO);
+  load(&good).unwrap();
+  for (from, to, expected) in [
+    ("web-01", "web/01", "host"),
+    ("web-01", "", "host"),
+    ("\"app\"", "\"..\"", "stack name"),
+    ("https://", "ssh://", "must start with"),
+    ("https://", "https://me:token@", "credentials"),
+    ("stacks/app", "../app", "inside the repo"),
+    ("run_directory", "run_dir", "unknown field"),
+    ("host =", "require_pin = true\nhost =", "require_pin"),
+    ("ssh-ed25519", "ssh-dss", "entry 1"),
+  ] {
+    let e = error(load(&good.replacen(from, to, 1)));
+    assert!(e.contains(expected), "{to}: {e}");
+  }
+  assert!(
+    error(load(&policy_text(&[], REPO)))
+      .contains("'signers' is empty")
+  );
+  let stacks = good.split_once("[[stack]]").unwrap().1;
+  assert!(
+    error(load(&format!("{good}[[stack]]{stacks}")))
+      .contains("listed twice")
+  );
+}
+
+/// A change Core could make, and what the error must say.
+type Refusal<'a, T> = (&'a dyn Fn(&mut T), &'a str);
+
+#[test]
+fn refuses_what_core_changed() {
+  let policy =
+    load(&policy_text(&[&TestKey::ed25519()], REPO)).unwrap();
+  let check = |change: &dyn Fn(&mut Stack)| {
+    let mut stack = stack();
+    change(&mut stack);
+    policy.stack(&stack, None).map(|_| ())
+  };
+  // The same place, spelled differently.
+  check(&|_| {}).unwrap();
+  check(&|s| s.config.run_directory = "/stacks//app/".into())
+    .unwrap();
+  check(&|s| s.config.repo = "me/infra.git".into()).unwrap();
+  check(&|s| s.config.git_provider = "Git.Example.com".into())
+    .unwrap();
+
+  let command = || SystemCommand {
+    command: String::from("id"),
+    ..Default::default()
+  };
+  let refusals: [Refusal<Stack>; 9] = [
+    (&|s| s.name = "other".into(), "not in this host's"),
+    (&|s| s.name = "App".into(), "not in this host's"),
+    (&|s| s.config.run_directory = "".into(), "run directory"),
+    (
+      &|s| s.config.run_directory = "stacks/app/../db".into(),
+      "run directory",
+    ),
+    (&|s| s.config.repo = "evil/infra".into(), "repo"),
+    (
+      &|s| s.config.git_provider = "git.evil.example".into(),
+      "repo",
+    ),
+    (&|s| s.config.git_https = false, "repo"),
+    (&|s| s.config.pre_deploy = command(), "pre deploy command"),
+    (&|s| s.config.post_deploy = command(), "post deploy command"),
+  ];
+  for (change, expected) in refusals {
+    let e = error(check(change));
+    assert!(e.contains(expected), "{e}");
+  }
+
+  // Through a linked Repo.
+  let linked = |change: &dyn Fn(&mut Repo)| {
+    let mut repo = Repo {
+      name: String::from("infra"),
+      ..Default::default()
+    };
+    repo.config.git_provider = String::from("git.example.com");
+    repo.config.repo = String::from("me/infra");
+    change(&mut repo);
+    let mut stack = stack();
+    stack.config.repo = String::new();
+    policy.stack(&stack, Some(&repo)).map(|_| ())
+  };
+  linked(&|_| {}).unwrap();
+  let refusals: [Refusal<Repo>; 4] = [
+    (&|r| r.config.on_clone = command(), "on clone command"),
+    (&|r| r.config.on_pull = command(), "on pull command"),
+    (&|r| r.config.environment = "A=b".into(), "environment"),
+    (&|r| r.config.repo = "evil/infra".into(), "repo"),
+  ];
+  for (change, expected) in refusals {
+    let e = error(linked(change));
+    assert!(e.contains(expected), "{e}");
+  }
+}
+
+#[test]
+fn run_directories_compare_by_place() {
+  for (input, expected) in [
+    ("", "/"),
+    ("/", "/"),
+    (".", "/"),
+    ("./a//b/", "a/b"),
+    ("/a", "a"),
+  ] {
+    assert_eq!(normal_directory(input).unwrap(), expected);
+  }
+  assert!(normal_directory("a/..").is_err());
+}
+
+#[test]
+fn newest_tag_is_the_latest_time() {
+  let refs = "\
+1\trefs/tags/quomodo/web-01/app/20260101T000000Z
+2\trefs/tags/quomodo/web-01/app/20261231T235959Z
+3\trefs/tags/quomodo/web-01/app/99999999T000000Z
+4\trefs/tags/quomodo/web-01/app/latest
+5\trefs/tags/quomodo/web-01/app/x/20270101T000000Z
+6\trefs/tags/quomodo/web-01/app2/20270101T000000Z
+7\trefs/heads/refs/tags/quomodo/web-01/app/20270101T000000Z
+";
+  assert_eq!(
+    tag::newest(refs, "quomodo/web-01/app/").as_deref(),
+    Some("20261231T235959Z")
+  );
+  assert_eq!(tag::newest(refs, "quomodo/db-01/app/"), None);
+}
+
+#[test]
+fn only_signed_ways_to_change_the_host() {
+  let request = |kind: &str, params: serde_json::Value| {
+    serde_json::from_value::<PeripheryRequest>(
+      serde_json::json!({ "type": kind, "params": params }),
+    )
+    .unwrap()
+  };
+  let repo = serde_json::json!({
+    "name": "x", "provider": "x", "https": true, "branch": "main",
+    "default_folder": "Repos",
+  });
+  for (kind, params) in [
+    ("CloneRepo", serde_json::json!({ "args": repo })),
+    ("PullRepo", serde_json::json!({ "args": repo })),
+    ("PullOrCloneRepo", serde_json::json!({ "args": repo })),
+    (
+      "RenameRepo",
+      serde_json::json!({ "curr_name": "a", "new_name": "b" }),
+    ),
+    (
+      "DeleteRepo",
+      serde_json::json!({ "name": "/etc", "is_build": false }),
+    ),
+    (
+      "GetLatestCommit",
+      serde_json::json!({ "name": "a", "path": "/tmp/a" }),
+    ),
+    ("DestroyStack", serde_json::json!({ "stack": "app" })),
+    ("PruneSystem", serde_json::json!({})),
+    (
+      "StackUnits",
+      serde_json::json!({ "stack": "..", "action": "Stop" }),
+    ),
+    ("GetStackLog", serde_json::json!({ "stack": "." })),
+  ] {
+    assert!(allowed(&request(kind, params)).is_err(), "{kind}");
+  }
+  for (kind, params) in [
+    ("GetHealth", serde_json::json!({})),
+    ("ListContainers", serde_json::json!({})),
+    ("PruneImages", serde_json::json!({})),
+    (
+      "StackUnits",
+      serde_json::json!({ "stack": "app", "action": "Restart" }),
+    ),
+    ("GetStackLog", serde_json::json!({ "stack": "app" })),
+  ] {
+    assert!(allowed(&request(kind, params)).is_ok(), "{kind}");
+  }
+}
+
+// =========
+//  DEPLOYS
+// =========
+
+/// A repo served over plain http, a policy, and the agent's state.
+struct Host {
+  dir: PathBuf,
+  provider: String,
+  signed: Arc<Signed>,
+  key: TestKey,
+}
+
+impl Host {
+  fn new(name: &str) -> Host {
+    let dir = test_dir(name);
+    let provider = serve(dir.clone());
+    let key = TestKey::sk_ed25519();
+    let policy = dir.join("signed-deploys.toml");
+    std::fs::write(
+      &policy,
+      // The second signer is a spare that never signs here.
+      policy_text(
+        &[&TestKey::ed25519(), &key],
+        &format!("http://{provider}/repo/.git"),
+      ),
+    )
+    .unwrap();
+    chmod(&policy, 0o644);
+    let host = Host {
+      signed: Arc::new(Signed {
+        policy_owner: policy.metadata().unwrap().uid(),
+        policy_top: dir.clone(),
+        policy,
+        directory: dir.join("signed"),
+      }),
+      dir,
+      provider,
+      key,
+    };
+    std::fs::create_dir(host.dir.join("repo")).unwrap();
+    host.git(&["init", "-q", "-b", "main"]);
+    host.commit("v1");
+    host
+  }
+
+  fn git(&self, args: &[&str]) -> String {
+    self.git_stdin(args, "")
+  }
+
+  fn git_stdin(&self, args: &[&str], stdin: &str) -> String {
+    let mut child = Command::new("git")
+      .current_dir(self.dir.join("repo"))
+      .env("GIT_CONFIG_GLOBAL", "/dev/null")
+      .env("GIT_CONFIG_NOSYSTEM", "1")
+      .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+      .args(args)
+      .stdin(Stdio::piped())
+      .stdout(Stdio::piped())
+      .spawn()
+      .unwrap();
+    child
+      .stdin
+      .take()
+      .unwrap()
+      .write_all(stdin.as_bytes())
+      .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "git {args:?}");
+    String::from_utf8(output.stdout).unwrap().trim().to_string()
+  }
+
+  /// Commit `contents` as the Stack's one file.
+  fn commit(&self, contents: &str) -> String {
+    self.write("stacks/app/web.container", contents);
+    self.commit_all()
+  }
+
+  fn write(&self, path: &str, contents: &str) {
+    let path = self.dir.join("repo").join(path);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, contents).unwrap();
+  }
+
+  fn commit_all(&self) -> String {
+    self.git(&["add", "-A"]);
+    self.git(&["commit", "-qm", "change"]);
+    self.git(&["rev-parse", "HEAD"])
+  }
+
+  /// Put a tag object signed as `signed_as` under the name `name`.
+  fn tag(
+    &self,
+    name: &str,
+    signed_as: &str,
+    commit: &str,
+    directory: &str,
+    key: Option<&TestKey>,
+  ) {
+    let mut tag = format!(
+      "object {commit}\ntype commit\ntag {signed_as}\ntagger t <t@example.com> 1700000000 +0000\n\nDeploy app\n\nQuomodo-Run-Directory: {directory}\n"
+    );
+    if let Some(key) = key {
+      tag.push_str(&key.sign(tag.as_bytes(), TOUCH));
+    }
+    let object = self.git_stdin(
+      &["hash-object", "-t", "tag", "-w", "--stdin"],
+      &tag,
+    );
+    self.git(&["update-ref", &format!("refs/tags/{name}"), &object]);
+  }
+
+  /// Sign `commit` for this host and Stack.
+  fn sign(&self, time: &str, commit: &str) {
+    let name = format!("quomodo/web-01/app/{time}");
+    self.tag(&name, &name, commit, "stacks/app", Some(&self.key));
+  }
+
+  fn stack(&self) -> Stack {
+    let mut stack = stack();
+    stack.config.git_provider = self.provider.clone();
+    stack.config.git_https = false;
+    stack.config.repo = String::from("repo/.git");
+    stack
+  }
+
+  async fn deploy(
+    &self,
+  ) -> anyhow::Result<Option<(PulledStack, Vec<Log>)>> {
+    self.git(&["update-server-info"]);
+    let mut logs = Vec::new();
+    let pulled = self
+      .signed
+      .checkout_stack(&self.stack(), None, None, &mut logs)
+      .await?;
+    if pulled.is_none() {
+      assert_eq!(logs.len(), 1);
+      assert!(logs[0].success);
+      assert!(logs[0].stdout.contains("web-01/app=stacks/app"));
+    }
+    Ok(pulled.map(|pulled| (pulled, logs)))
+  }
+
+  /// Deploy, and read back the unit file.
+  async fn deployed(&self) -> String {
+    let (pulled, _) = self.deploy().await.unwrap().unwrap();
+    std::fs::read_to_string(
+      pulled.run_directory.join("web.container"),
+    )
+    .unwrap()
+  }
+
+  async fn refused(&self) -> String {
+    error(self.deploy().await)
+  }
+}
+
+impl Drop for Host {
+  fn drop(&mut self) {
+    let _ = std::fs::remove_dir_all(&self.dir);
+  }
+}
+
+/// Serve the files under `root` until the test ends.
+fn serve(root: PathBuf) -> String {
+  let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+  let address = listener.local_addr().unwrap().to_string();
+  std::thread::spawn(move || {
+    for stream in listener.incoming() {
+      let Ok(mut stream) = stream else { return };
+      let root = root.clone();
+      std::thread::spawn(move || {
+        let mut request = Vec::new();
+        let mut buf = [0; 4096];
+        while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+          match stream.read(&mut buf) {
+            Ok(n) if n > 0 => request.extend_from_slice(&buf[..n]),
+            _ => return,
+          }
+        }
+        let request = String::from_utf8_lossy(&request);
+        let path = request
+          .split_whitespace()
+          .nth(1)
+          .and_then(|path| path.split('?').next())
+          .unwrap_or_default();
+        let (status, body) =
+          match std::fs::read(root.join(&path[1..])) {
+            Ok(body) => ("200 OK", body),
+            Err(_) => ("404 Not Found", Vec::new()),
+          };
+        let _ = write!(
+          stream,
+          "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+          body.len()
+        );
+        let _ = stream.write_all(&body);
+      });
+    }
+  });
+  address
+}
+
+#[tokio::test]
+async fn deploys_only_what_is_signed() {
+  let host = Host::new("flow");
+  let v1 = host.git(&["rev-parse", "HEAD"]);
+  assert!(host.deploy().await.unwrap().is_none());
+
+  host.sign("20260101T000000Z", &v1);
+  // Merged, not signed.
+  let v2 = host.commit("v2");
+  assert_eq!(host.deployed().await, "v1");
+  // Deploying the same tag again is not a replay.
+  assert_eq!(host.deployed().await, "v1");
+  host.sign("20260102T000000Z", &v2);
+  assert_eq!(host.deployed().await, "v2");
+
+  // Going back takes a new signature.
+  host.git(&["tag", "-d", "quomodo/web-01/app/20260102T000000Z"]);
+  let e = host.refused().await;
+  assert!(e.contains("older than 20260102T000000Z"), "{e}");
+  host.sign("20260103T000000Z", &v1);
+  assert_eq!(host.deployed().await, "v1");
+
+  // The same time can't be signed twice.
+  host.sign("20260103T000000Z", &v2);
+  assert!(host.refused().await.contains("different tag"));
+
+  // Nothing is left behind.
+  assert_eq!(
+    std::fs::read_dir(host.signed.directory.join("work"))
+      .unwrap()
+      .count(),
+    0
+  );
+}
+
+#[tokio::test]
+async fn refuses_bad_tags() {
+  let host = Host::new("refusals");
+  let v1 = host.git(&["rev-parse", "HEAD"]);
+  host.sign("20260101T000000Z", &v1);
+  assert_eq!(host.deployed().await, "v1");
+  let evil = host.commit("evil");
+
+  let name = "quomodo/web-01/app/20260201T000000Z";
+  let other = TestKey::sk_ed25519();
+  let ahead = |ahead: TimeDelta| {
+    let time: DateTime<Utc> = Utc::now() + ahead;
+    format!("quomodo/web-01/app/{}", time.format("%Y%m%dT%H%M%SZ"))
+  };
+  let future = ahead(TimeDelta::hours(2));
+  let dir = "stacks/app";
+  let key = Some(&host.key);
+  for (name, signed_as, directory, key, expected) in [
+    (name, name, dir, None, "no SSH signature"),
+    (name, name, dir, Some(&other), "not in this host's signers"),
+    // A real signature, for something else.
+    (
+      name,
+      "quomodo/db-01/app/20260201T000000Z",
+      dir,
+      key,
+      "signed as",
+    ),
+    (
+      name,
+      "quomodo/web-01/db/20260201T000000Z",
+      dir,
+      key,
+      "signed as",
+    ),
+    (
+      name,
+      "quomodo/web-01/app/20260101T000000Z",
+      dir,
+      key,
+      "signed as",
+    ),
+    (name, "v1.0", dir, key, "signed as"),
+    (name, name, "stacks/db", key, "run directory"),
+    (name, name, "/", key, "run directory"),
+    (&future, &future, dir, key, "dated"),
+  ] {
+    host.tag(name, signed_as, &evil, directory, key);
+    // An older good tag is there too, and is not used instead.
+    let e = host.refused().await;
+    assert!(e.contains(expected), "{signed_as}: {e}");
+    host.git(&["tag", "-d", name]);
+  }
+
+  // A lightweight tag.
+  host.git(&["tag", name, &evil]);
+  assert!(host.refused().await.contains("not signed"));
+  host.git(&["tag", "-d", name]);
+
+  // Moving a signature from another tag.
+  let tag = format!(
+    "object {evil}\ntype commit\ntag {name}\ntagger t <t@example.com> 1700000000 +0000\n\nQuomodo-Run-Directory: {dir}\n"
+  );
+  let moved =
+    host.key.sign(tag.replace(&evil, &v1).as_bytes(), TOUCH);
+  let object = host.git_stdin(
+    &["hash-object", "-t", "tag", "-w", "--stdin"],
+    &format!("{tag}{moved}"),
+  );
+  host.git(&["update-ref", &format!("refs/tags/{name}"), &object]);
+  assert!(host.refused().await.contains("does not match"));
+  host.git(&["tag", "-d", name]);
+
+  // None of them moved the record or stopped the good one.
+  assert_eq!(host.deployed().await, "v1");
+
+  // A clock a little ahead is fine.
+  let soon = ahead(TimeDelta::minutes(5));
+  host.tag(&soon, &soon, &evil, dir, key);
+  assert_eq!(host.deployed().await, "evil");
+}
+
+#[tokio::test]
+async fn checks_out_the_signed_bytes() {
+  let host = Host::new("exact");
+  host.write("stacks/app/web.container", "a\n$Id$\n");
+  host.write("stacks/app/big.lfs", "pointer\n");
+  host.write("shared/main.cf", "shared\n");
+  std::os::unix::fs::symlink(
+    "../../shared",
+    host.dir.join("repo/stacks/app/shared"),
+  )
+  .unwrap();
+  host.git(&["add", "-A"]);
+  // Added last, so the files above are stored as written.
+  host.write(
+    ".gitattributes",
+    "*.container text eol=crlf ident\n*.cf working-tree-encoding=UTF-16\n*.lfs filter=lfs\n",
+  );
+  host.git(&["add", ".gitattributes"]);
+  host.git(&["commit", "-qm", "attributes"]);
+  let commit = host.git(&["rev-parse", "HEAD"]);
+  host.sign("20260101T000000Z", &commit);
+
+  let (pulled, logs) = host.deploy().await.unwrap().unwrap();
+  assert!(logs[0].stdout.contains(&commit), "{}", logs[0].stdout);
+  let read = crate::quadlet::read_stack_files(&pulled).await.unwrap();
+  let files = read
+    .files
+    .iter()
+    .map(|f| (f.path.as_str(), f.contents.as_str()))
+    .collect::<Vec<_>>();
+  assert_eq!(
+    files,
+    vec![
+      ("big.lfs", "pointer\n"),
+      ("shared/main.cf", "shared\n"),
+      ("web.container", "a\n$Id$\n"),
+    ]
+  );
+  let dir = pulled.repo_root.clone();
+  assert_eq!(dir.metadata().unwrap().mode() & 0o777, 0o700);
+  assert!(!dir.join(".git/hooks").exists());
+  drop(pulled);
+  assert!(!dir.exists());
+}
+
+#[tokio::test]
+async fn one_signed_deploy_at_a_time() {
+  let host = Host::new("lock");
+  let v1 = host.git(&["rev-parse", "HEAD"]);
+  host.sign("20260101T000000Z", &v1);
+  let (first, _) = host.deploy().await.unwrap().unwrap();
+  let wait = std::time::Duration::from_secs(2);
+  assert!(tokio::time::timeout(wait, host.deploy()).await.is_err());
+  drop(first);
+  assert_eq!(host.deployed().await, "v1");
+}
+
+#[tokio::test]
+async fn a_damaged_record_is_not_ignored() {
+  let host = Host::new("record");
+  let v1 = host.git(&["rev-parse", "HEAD"]);
+  host.sign("20260101T000000Z", &v1);
+  assert_eq!(host.deployed().await, "v1");
+  let record = host.signed.directory.join("app.json");
+  std::fs::write(&record, "{").unwrap();
+  assert!(host.refused().await.contains("is damaged"));
+  std::fs::remove_file(&record).unwrap();
+  assert_eq!(host.deployed().await, "v1");
+}
