@@ -20,7 +20,7 @@ use komodo_client::entities::{
 use periphery_client::api::quadlet::DestroyStack;
 
 use crate::{
-  api::write::refresh_stack_cache,
+  api::write::{Refreshed, refresh_stack_cache},
   config::core_config,
   helpers::{
     periphery_client,
@@ -215,7 +215,7 @@ impl super::KomodoResource for Stack {
     update: &mut Update,
   ) -> anyhow::Result<()> {
     let signed = match refresh_stack_cache(created).await {
-      Ok((_, signed)) => signed,
+      Ok(Refreshed { signed, .. }) => signed,
       Err(e) => {
         update.push_error_log(
           "Refresh stack cache",

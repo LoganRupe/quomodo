@@ -26,7 +26,7 @@ use komodo_client::{
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::write::{WriteArgs, refresh_stack_cache},
+  api::write::{Refreshed, WriteArgs, refresh_stack_cache},
   helpers::{
     all_resources::AllResourcesById, query::get_id_to_tags,
     update::update_update,
@@ -37,8 +37,8 @@ use crate::{
   sync::{
     ResourceSyncTrait,
     deploy::{
-      SyncDeployParams, build_deploy_cache, config_changed,
-      deploy_from_cache,
+      SyncDeployParams, build_deploy_cache, deploy_from_cache,
+      policy_input_changed,
     },
     execute::{ExecuteResourceSync, get_updates_for_execution},
     remote::RemoteResources,
@@ -208,6 +208,7 @@ impl Resolve<ExecuteArgs> for RunSync {
 
     // Signing is the last step before a deploy, so don't go by what the
     // last refresh saw. Nor by a signature the host no longer asks for.
+    let mut check_after = Vec::new();
     for toml in toml_stacks.iter().filter(|stack| stack.deploy) {
       let Some(stack) = stacks_by_name.get_mut(&toml.name) else {
         continue;
@@ -218,20 +219,22 @@ impl Resolve<ExecuteArgs> for RunSync {
       {
         continue;
       }
+      let repo = all_resources
+        .repos
+        .get(&stack.config.linked_repo)
+        .and_then(|repo| {
+          let toml =
+            resources.repos.iter().find(|r| r.name == repo.name)?;
+          Some((toml, repo))
+        });
       // What waits is about to change with the config. The deploy asks.
-      if config_changed(toml, stack)? {
+      if policy_input_changed(toml, stack, repo)? {
         stack.info.awaiting_signature = None;
         stack.info.signed_hash = None;
+        check_after.push(stack.clone());
         continue;
       }
-      if let Err(e) | Ok((_, Some(Err(e)))) =
-        refresh_stack_cache(stack).await
-      {
-        update.push_error_log(
-          &format!("Check the signature of Stack {}", stack.name),
-          format_serror(&e.into()),
-        );
-      }
+      check_signature(stack, &mut update.logs).await;
       *stack = crate::resource::get::<Stack>(&stack.id).await?;
     }
 
@@ -378,6 +381,10 @@ impl Resolve<ExecuteArgs> for RunSync {
     // Execute the deploy cache
     deploy_from_cache(deploy_cache, &mut update.logs).await;
 
+    for stack in &check_after {
+      check_signature(stack, &mut update.logs).await;
+    }
+
     let db = db_client();
 
     if let Err(e) = update_one_by_id(
@@ -434,5 +441,20 @@ impl Resolve<ExecuteArgs> for RunSync {
 fn maybe_extend(logs: &mut Vec<Log>, log: Option<Log>) {
   if let Some(log) = log {
     logs.push(log);
+  }
+}
+
+/// Refresh a Stack, and log an error if its host refuses the signature.
+async fn check_signature(stack: &Stack, logs: &mut Vec<Log>) {
+  if let Err(e)
+  | Ok(Refreshed {
+    signed: Some(Err(e)),
+    ..
+  }) = refresh_stack_cache(stack).await
+  {
+    logs.push(Log::error(
+      &format!("Check the signature of Stack {}", stack.name),
+      format_serror(&e.into()),
+    ));
   }
 }

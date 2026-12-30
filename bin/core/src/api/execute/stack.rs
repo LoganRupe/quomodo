@@ -19,7 +19,7 @@ use mogh_resolver::Resolve;
 use periphery_client::api::quadlet::{self, StackUnitAction};
 
 use crate::{
-  api::write::refresh_stack_cache,
+  api::write::{Refreshed, refresh_stack_cache},
   helpers::{
     periphery_client, stack_git_token,
     update::{add_update_without_send, update_update},
@@ -118,6 +118,12 @@ impl Resolve<ExecuteArgs> for DeployStack {
       None
     };
 
+    let repo_config = |repo: &Option<Repo>| {
+      to_bson(&repo.as_ref().map(|repo| &repo.config))
+        .context("Failed to serialize the linked Repo's config")
+    };
+    let repo_as_read = repo_config(&repo)?;
+
     // get the action state for the stack (or insert default).
     let action_state =
       action_states().stack.get_or_insert_default(&stack.id).await;
@@ -153,17 +159,23 @@ impl Resolve<ExecuteArgs> for DeployStack {
 
     // Read the latest files from Core's clone so the secret
     // references can be resolved before the agent deploys.
-    let (latest, signed) = refresh_stack_cache(&stack)
+    let Refreshed {
+      latest,
+      signed,
+      stack: read_stack,
+      repo: read_repo,
+    } = refresh_stack_cache(&stack)
       .await
       .context("Failed to refresh stack files before deploy")?;
     // An update that found the Stack idle can still land after the guard
     // above. The files would be those of the new configuration, and the
     // Server and secrets those of the old.
-    let now = resource::get::<Stack>(&stack.id).await?;
-    if unchanged(&now)? != as_read {
+    if unchanged(&read_stack)? != as_read
+      || repo_config(&read_repo)? != repo_as_read
+    {
       return Err(
         anyhow!(
-          "The Stack was changed as this deploy started. Deploy it again"
+          "The Stack or its Repo was changed as this deploy started. Deploy it again"
         )
         .into(),
       );
@@ -570,7 +582,8 @@ pub async fn decide_if_changed(
     return Ok(IfChanged::Skip(update));
   }
 
-  let (latest, signed) = refresh_stack_cache(&stack).await?;
+  let Refreshed { latest, signed, .. } =
+    refresh_stack_cache(&stack).await?;
   let stack = resource::get::<Stack>(&stack.id).await?;
 
   let state = stack_status_cache()

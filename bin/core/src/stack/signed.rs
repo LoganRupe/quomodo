@@ -141,10 +141,22 @@ pub async fn check_waiting(
       get_repo_stack_contents_at(stack, &latest.clone, commit)
         .await
         .ok()
+        .map(|read| as_deployed(stack, read))
     }
     _ => None,
   };
   waiting(latest, signed, deployed.as_ref())
+}
+
+/// The run directory may have been another one of the same commit then.
+fn as_deployed(
+  stack: &Stack,
+  read: RemoteStackContents,
+) -> RemoteStackContents {
+  RemoteStackContents {
+    files: stack.info.deployed_contents.clone().unwrap_or_default(),
+    ..read
+  }
 }
 
 fn waiting(
@@ -225,6 +237,15 @@ mod tests {
     let signature = (true, None);
     let deploy = |hash: &str| (false, Some(format!("commit-{hash}")));
     let nothing = (false, None);
+
+    // The same commit, and signed for another run directory since.
+    let mut stack = Stack::default();
+    stack.info.deployed_contents = Some(files("old").files);
+    let same = |contents| {
+      files_hash(&as_deployed(&stack, files(contents)))
+        == files_hash(&files(contents))
+    };
+    assert!(same("old") && !same("new"));
 
     // Nothing signed: never deployed, or from before signing was turned on,
     // even if that is the latest.
