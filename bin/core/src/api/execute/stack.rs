@@ -589,7 +589,8 @@ pub async fn decide_if_changed(
     takes_only_signed,
     stack: read_stack,
     ..
-  } = refresh_stack_cache(&stack, None).await?;
+  } = refresh_stack_cache(&stack, ask_signed_deploys(&stack).await)
+    .await?;
   // With the config the files were read by, and what it stored.
   let stack = Stack {
     config: read_stack.config,
@@ -615,6 +616,10 @@ pub async fn decide_if_changed(
     Some(contents) => {
       is_deployed(&stack, contents).await?
         && state == StackState::Running
+        // Files that ran before they were signed still get their signed
+        // deploy, or the Stack would wait for it for ever.
+        && (signed.is_none()
+          || stack.info.deployed_files_hash == files_hash(contents))
     }
     None => true,
   };

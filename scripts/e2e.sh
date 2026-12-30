@@ -1269,6 +1269,18 @@ for i in $(seq 1 30); do [ "$($SG state)" = running ] && break; sleep 2; done
 $SG DeployStackIfChanged | grep -q '"noop": true' || fail "a second DeployStackIfChanged redeployed the signed commit"
 echo "signed: the push webhook deployed v1"
 
+# What ran before signing was on is deployed once it is signed, which
+# restarts nothing. What is merged after that waits.
+started() { hexec podman inspect -f '{{.State.StartedAt}}' e2e-before; }
+SINCE=$(started)
+sign "web-01/e2e-before=before" >/dev/null || fail "quomodo-sign failed for a stack that ran already"
+$BF DeployStackIfChanged | grep -q '"noop": false' || fail "the first signature of what runs did not deploy"
+$BF DeployStackIfChanged | grep -q '"noop": true' || fail "the first signature of what runs deployed twice"
+[ "$(started)" = "$SINCE" ] || fail "signing what runs restarted it"
+echo "# merged" >> "$WORK/git/work/before/before.container"; publish "change before"
+awaits "$BF" "web-01/e2e-before=before" || fail "a change after the first signature does not show as awaiting one"
+echo "signed what ran already: deployed without a restart, and the next change waits"
+
 # Its secret can't be resolved, which matters to nobody before it is signed.
 signed_unit v2; sed -i '/^Image=/a Secret=[[E2E_MISSING]],type=env,target=X' "$WORK/git/work/signed/signed.container"
 publish "signed v2 with a missing secret"; MISSING=$($GIT rev-parse HEAD)

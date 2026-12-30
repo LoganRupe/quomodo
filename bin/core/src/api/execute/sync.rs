@@ -27,7 +27,7 @@ use komodo_client::{
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::write::{Refreshed, WriteArgs, refresh_stack_cache},
+  api::write::{WriteArgs, refresh_stack_cache},
   helpers::{
     all_resources::AllResourcesById, query::get_id_to_tags,
     update::update_update,
@@ -439,43 +439,52 @@ async fn check_signatures(
   toml_stacks: &[ResourceToml<PartialStackConfig>],
   stacks_by_name: &mut HashMap<String, Stack>,
 ) -> Option<Vec<Log>> {
+  let mut logs = None;
+  for toml in toml_stacks.iter().filter(|stack| stack.deploy) {
+    let known = stacks_by_name.get_mut(&toml.name);
+    match check_signature(&toml.name, known).await {
+      Ok(false) => {}
+      Ok(true) => {
+        logs.get_or_insert_with(Vec::new);
+      }
+      Err(e) => logs.get_or_insert_with(Vec::new).push(Log::error(
+        &format!("Check the signature of Stack {}", toml.name),
+        format_serror(&e.into()),
+      )),
+    }
+  }
+  logs
+}
+
+/// Whether the Stack was refreshed. `known` gets what that stored.
+async fn check_signature(
+  name: &str,
+  known: Option<&mut Stack>,
+) -> anyhow::Result<bool> {
+  let Some(stack) = db_client()
+    .stacks
+    .find_one(doc! { "name": name })
+    .await
+    .context("Failed to query db for the Stack")?
+  else {
+    // The sync has yet to create it.
+    return Ok(false);
+  };
   let waits = |stack: &Stack| {
     stack.info.awaiting_signature.is_some()
       || stack.info.signed_hash.is_some()
   };
-  let mut logs = None;
-  for toml in toml_stacks.iter().filter(|stack| stack.deploy) {
-    // The sync may have yet to create it.
-    let Ok(stack) = crate::resource::get::<Stack>(&toml.name).await
-    else {
-      continue;
-    };
-    let known = stacks_by_name.get_mut(&toml.name);
-    if !waits(&stack)
-      && !known.as_deref().is_some_and(waits)
-      && !takes_only_signed(&stack).await
-    {
-      continue;
-    }
-    let logs = logs.get_or_insert_with(Vec::new);
-    if let Err(e)
-    | Ok(Refreshed {
-      signed: Some(Err(e)),
-      ..
-    }) = refresh_stack_cache(&stack, None).await
-    {
-      logs.push(Log::error(
-        &format!("Check the signature of Stack {}", stack.name),
-        format_serror(&e.into()),
-      ));
-    }
-    // Not its config: what the sync changes there decides a deploy too.
-    if let Some(known) = known
-      && let Ok(stack) =
-        crate::resource::get::<Stack>(&stack.id).await
-    {
-      known.info = stack.info;
-    }
+  if !waits(&stack)
+    && !known.as_deref().is_some_and(waits)
+    && !takes_only_signed(&stack).await
+  {
+    return Ok(false);
   }
-  logs
+  let refreshed = refresh_stack_cache(&stack, None).await;
+  // Not its config: what the sync changes there decides a deploy too.
+  if let Some(known) = known {
+    known.info = crate::resource::get::<Stack>(&stack.id).await?.info;
+  }
+  refreshed?.signed.transpose()?;
+  Ok(true)
 }
