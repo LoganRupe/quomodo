@@ -985,3 +985,203 @@ async fn a_damaged_record_is_not_ignored() {
   std::fs::remove_file(&record).unwrap();
   assert_eq!(host.deployed().await, "v1");
 }
+
+// ==============
+//  QUOMODO-SIGN
+// ==============
+
+/// Someone's clone of the repo, a key in a file, and scripts/quomodo-sign.
+struct Laptop {
+  dir: PathBuf,
+}
+
+impl Laptop {
+  /// Makes the key the only signer of `host`.
+  fn new(host: &Host) -> Laptop {
+    let dir = host.dir.join("laptop");
+    let origin = host.dir.join("repo");
+    let run = |command: &mut Command| {
+      assert!(command.output().unwrap().status.success());
+    };
+    run(Command::new("git").arg("clone").arg(origin).arg(&dir));
+    let laptop = Laptop { dir };
+    laptop.keygen("key");
+    let policy =
+      std::fs::read_to_string(&host.signed.policy).unwrap();
+    let (_, stacks) = policy.split_once("[[stack]]").unwrap();
+    std::fs::write(
+      &host.signed.policy,
+      format!(
+        "host = \"web-01\"\nsigners = [{:?}]\n[[stack]]{stacks}",
+        laptop.public("key")
+      ),
+    )
+    .unwrap();
+    laptop
+  }
+
+  fn keygen(&self, name: &str) {
+    let status = Command::new("ssh-keygen")
+      .args(["-q", "-t", "ed25519", "-N", "", "-f", name])
+      .current_dir(&self.dir)
+      .status()
+      .unwrap();
+    assert!(status.success());
+  }
+
+  fn public(&self, name: &str) -> String {
+    std::fs::read_to_string(self.dir.join(format!("{name}.pub")))
+      .unwrap()
+      .trim()
+      .to_string()
+  }
+
+  /// Run it, and answer yes to every question. Returns what it printed.
+  fn sign(&self, args: &[&str]) -> Result<String, String> {
+    self.sign_with("key", args)
+  }
+
+  fn sign_with(
+    &self,
+    key: &str,
+    args: &[&str],
+  ) -> Result<String, String> {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+      .join("../../scripts/quomodo-sign");
+    let mut child = Command::new("python3")
+      .arg(script)
+      .args(["--key", key])
+      .args(args)
+      .current_dir(&self.dir)
+      .env("XDG_CONFIG_HOME", self.dir.join("config"))
+      .env("GIT_CONFIG_GLOBAL", "/dev/null")
+      .env("GIT_COMMITTER_NAME", "t")
+      .env("GIT_COMMITTER_EMAIL", "t@example.com")
+      .stdin(Stdio::piped())
+      .stdout(Stdio::piped())
+      .stderr(Stdio::piped())
+      .spawn()
+      .unwrap();
+    child.stdin.take().unwrap().write_all(b"y\ny\ny\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    let text = |bytes| String::from_utf8(bytes).unwrap();
+    if output.status.success() {
+      Ok(text(output.stdout))
+    } else {
+      Err(text(output.stderr))
+    }
+  }
+}
+
+#[tokio::test]
+async fn deploys_what_quomodo_sign_signs() {
+  let host = Host::new("sign");
+  let laptop = Laptop::new(&host);
+  let v1 = host.git(&["rev-parse", "HEAD"]);
+
+  let e = laptop.sign(&["web-01/app"]).unwrap_err();
+  assert!(e.contains("Name its run directory"), "{e}");
+  assert!(laptop.sign(&["web-01/app=stacks/none"]).is_err());
+  for bad in ["app", "web-01/..", "web-01/app/x", "web-01/app=../x"] {
+    assert!(laptop.sign(&[bad]).is_err(), "{bad}");
+  }
+  assert!(host.deploy().await.unwrap().is_none());
+
+  let out = laptop.sign(&["web-01/app=/stacks/app/"]).unwrap();
+  assert!(out.contains("=== web.container (new)"), "{out}");
+  assert!(out.contains("+v1"), "{out}");
+  assert_eq!(host.deployed().await, "v1");
+
+  // Without arguments, only what changed.
+  host.write("stacks/db/db.container", "db");
+  host.commit_all();
+  let out = laptop.sign(&[]).unwrap();
+  assert!(out.contains("Nothing to sign"), "{out}");
+  host.commit("v2\n");
+  assert_eq!(host.deployed().await, "v1");
+  let out = laptop.sign(&[]).unwrap();
+  assert!(out.contains("-v1"), "{out}");
+  assert!(out.contains("+v2"), "{out}");
+  assert_eq!(host.deployed().await, "v2\n");
+
+  // Straight after, so the time must move past the last one's. And back
+  // to an older commit.
+  let out = laptop.sign(&["web-01/app", "--commit", &v1]).unwrap();
+  assert!(out.contains("+v1"), "{out}");
+  assert_eq!(host.deployed().await, "v1");
+}
+
+#[tokio::test]
+async fn quomodo_sign_hides_nothing() {
+  let host = Host::new("hides");
+  let laptop = Laptop::new(&host);
+  host.git(&["config", "receive.denyCurrentBranch", "ignore"]);
+  laptop.sign(&["web-01/app=stacks/app"]).unwrap();
+
+  let app = host.dir.join("repo/stacks/app");
+  let link = |to: &str, name: &str| {
+    std::os::unix::fs::symlink(to, app.join(name)).unwrap();
+  };
+  host.write("shared/main.cf", "shared by link\n");
+  host.write("stacks/app/run.sh", "#!/bin/sh\n");
+  chmod(&app.join("run.sh"), 0o755);
+  // Reads as `Image=good` in a terminal that follows the control codes.
+  host.write(
+    "stacks/app/web.container",
+    "Image=evil\u{202e}\u{1b}[2K\rImage=good\n",
+  );
+  std::fs::write(app.join("logo.png"), [0x89, b'P', 0xff]).unwrap();
+  link("../../shared", "shared");
+  link("..", "loop");
+  link("/etc/passwd", "outside");
+  host.commit_all();
+
+  // A deploy someone else signed is not what to compare with.
+  laptop.keygen("other");
+  laptop
+    .sign_with("other", &["web-01/app=stacks/app"])
+    .unwrap();
+  let out = laptop.sign(&["web-01/app"]).unwrap();
+  for expected in [
+    "not signed by a key you know",
+    "=== shared/main.cf (new)",
+    "+shared by link",
+    "=== run.sh (new, executable)",
+    "-v1",
+    "+Image=evil\\u202e\\x1b[2K\\rImage=good",
+    "3 bytes, sha256 ",
+    "Not deployed: loop: ",
+    "Not deployed: outside: ",
+  ] {
+    assert!(out.contains(expected), "{expected}\n{out}");
+  }
+
+  // What was shown is what the agent reads.
+  let (pulled, _) = host.deploy().await.unwrap().unwrap();
+  let read = crate::quadlet::read_stack_files(&pulled).await.unwrap();
+  let mut names = read
+    .files
+    .iter()
+    .map(|f| &f.path)
+    .chain(read.blobs.iter().map(|b| &b.path))
+    .collect::<Vec<_>>();
+  names.sort();
+  assert_eq!(
+    names,
+    ["logo.png", "run.sh", "shared/main.cf", "web.container"]
+  );
+  assert_eq!(read.skipped_links.len(), 2);
+
+  // Once the other key is known, it is.
+  let config = laptop.dir.join("config/quomodo");
+  std::fs::create_dir_all(&config).unwrap();
+  std::fs::write(
+    config.join("signers"),
+    format!("# spare\n{}\n", laptop.public("other")),
+  )
+  .unwrap();
+  laptop.sign_with("other", &["web-01/app"]).unwrap();
+  let out = laptop.sign(&["web-01/app"]).unwrap();
+  assert!(!out.contains("not signed by"), "{out}");
+  assert!(out.contains("No file differs"), "{out}");
+}
