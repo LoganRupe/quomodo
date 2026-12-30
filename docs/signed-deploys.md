@@ -64,6 +64,12 @@ Core and the agent both need a release that has this, and the host needs `git`
    # skip_secret_interp = true
    ```
 
+   `signers` takes `sk-ssh-ed25519@openssh.com`,
+   `sk-ecdsa-sha2-nistp256@openssh.com` and `ssh-ed25519` keys, so no RSA.
+   `host` and `name` may hold letters, digits, `_`, `-` and `.`. `repo` starts
+   with `https://` or `http://` and holds no token: Core sends it, or set it
+   under `[[git_provider]]` in the agent's config.
+
    The file, and every directory above it, must belong to root and be
    writable by nobody else. A rootless agent has to be able to read it, so
    `chmod 644` it. The agent reads it on every deploy: a change needs no
@@ -160,7 +166,8 @@ directory only it can enter, and deploys from there. No hook, filter,
 submodule or leftover file from an earlier clone takes part, and
 `.gitattributes` changes nothing, so a Git LFS file is installed as its
 pointer. A symlink is followed only along paths in the commit. A file name
-that is not valid UTF-8 stops the deploy.
+that is not valid UTF-8 stops the deploy, and so does a git command that takes over
+10 minutes.
 
 It refuses what Core could use to get round this:
 
