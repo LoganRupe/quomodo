@@ -1172,6 +1172,16 @@ async fn quomodo_sign_hides_nothing() {
   );
   assert_eq!(read.skipped_links.len(), 2);
 
+  // Straight after the other key, so the time must move past its tag. One
+  // far ahead is not stepped over.
+  let ahead = chrono::Utc::now() + chrono::Duration::minutes(5);
+  let ahead = ahead.format("%Y%m%dT%H%M%SZ").to_string();
+  let tag = format!("quomodo/web-01/app/{ahead}");
+  host.git(&["tag", &tag]);
+  let e = laptop.sign(&["web-01/app"]).unwrap_err();
+  assert!(e.contains("is dated later than now"), "{e}");
+  host.git(&["tag", "-d", &tag]);
+
   // Once the other key is known, it is.
   let config = laptop.dir.join("config/quomodo");
   std::fs::create_dir_all(&config).unwrap();

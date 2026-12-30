@@ -404,17 +404,21 @@ def describe(commit):
 
 def sign(keys, remote, target, commit, files):
     now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
-    if target.time:
-        last = parse_time(target.time) + datetime.timedelta(seconds=1)
-        now = max(now, last)
-    time = now.strftime(TIME_FORMAT)
-    for tag in target.unknown:
-        if tag.split("/")[3] >= time:
+    # The host goes by the newest, so move past the others. A minute allows
+    # for a clock that is a little off.
+    for tag in target.unknown[:1]:
+        last = parse_time(tag.split("/")[3])
+        if last > now + datetime.timedelta(minutes=1):
             raise Failure(
                 f"{tag} is dated later than now, so the host would go by it. "
                 f"If it isn't yours, find out who pushed it. To delete it: "
                 f"git push {remote} :refs/tags/{tag}"
             )
+        now = max(now, last + datetime.timedelta(seconds=1))
+    if target.time:
+        last = parse_time(target.time) + datetime.timedelta(seconds=1)
+        now = max(now, last)
+    time = now.strftime(TIME_FORMAT)
 
     changed = target.old != files
     print()
