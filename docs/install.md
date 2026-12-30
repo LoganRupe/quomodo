@@ -437,5 +437,6 @@ and release events, which have no top-level `ref`, run them too. An Action
 gets the payload in `ARGS.WEBHOOK_BODY`, and the pushed branch in
 `ARGS.WEBHOOK_BRANCH` when the payload has a `ref`.
 
-The tags `quomodo-sign` pushes for [signed deploys](signed-deploys.md) run a
-Stack's, Procedure's or Action's webhook whatever branch it names.
+The tags `quomodo-sign` pushes for [signed deploys](signed-deploys.md) also
+run the webhook of the Stack they sign. For a Procedure or an Action, use
+`__ANY__`.

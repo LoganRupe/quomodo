@@ -115,22 +115,31 @@ first time, it shows every file. Then it asks, once per Stack.
 What it shows is what you approve, so read it. A binary file, or one over
 1 MiB, shows as its size and sha256 only.
 
-- **Another branch or commit:** `--commit origin/next`.
+- **Another branch or commit:** `--commit origin/next`, as that branch is on
+  the remote now. The command Core shows names the commit it shows the files
+  of.
 - **Going back:** sign the older commit again, with
   `quomodo-sign web-01/app --commit <hash>`. The old signature doesn't work
   twice. Core then shows the newer commit as awaiting a signature.
 - **More than one key:** put the public keys, one per line, in
   `~/.config/quomodo/signers`. Without that, it only trusts your own key's
-  signatures as "the last signed deploy".
+  signatures as "the last signed deploy", and tells you if your clone has seen
+  a newer one it can't check.
 
 A signature is a git tag, `quomodo/<host>/<stack>/<UTC time>`. Its message
 names the run directory. You can delete old ones. Keep the newest of each
 Stack: without it, the host has nothing to deploy.
 
-The webhook URLs in Core's UI don't change. A signature the host accepts counts
-as a push to the branch a Procedure's or Action's URL names. A Stack's webhook
-only runs for its own signatures. If your git server filters its webhooks by
-branch, let `quomodo/*` tags through.
+Your clone remembers the last signed deploy of each Stack it has seen. If its
+tag is gone from the remote, `quomodo-sign` says so, and still compares with
+it. A new clone can't know about a tag that was deleted before you made it.
+
+A Stack's webhook URL doesn't change: it also runs for the newest signature
+of that Stack. If the agent refuses that signature, the webhook does nothing,
+and deploying the Stack says why. A tag is no push to a branch, so to have a
+signature run a Procedure or an Action, put `__ANY__` in its webhook URL in
+place of the branch. It then runs for every push. If your git server filters
+its webhooks by branch, let `quomodo/*` tags through.
 
 ## What the host checks
 
@@ -150,7 +159,8 @@ Then it clones the signed commit from the repo in the policy into a new
 directory only it can enter, and deploys from there. No hook, filter,
 submodule or leftover file from an earlier clone takes part, and
 `.gitattributes` changes nothing, so a Git LFS file is installed as its
-pointer. A symlink is followed only along paths in the commit.
+pointer. A symlink is followed only along paths in the commit. A file name
+that is not valid UTF-8 stops the deploy.
 
 It refuses what Core could use to get round this:
 
@@ -207,6 +217,7 @@ way to log in that doesn't depend on either.
 | `Stack 'app' is not in this host's signed deploys policy` | Add it to the policy. |
 | `not in this host's signers` | Someone else signed the newest tag, or your new key isn't in the policy. Find out which. To delete the tag: `git push origin :refs/tags/<tag>`. |
 | `it is older than ..., which this host has already deployed` | The newest tag was deleted, or the git server is hiding it. Sign again. |
-| `it is dated ..., and this host's clock says ...` | Fix the clock that is wrong, and sign again. |
+| `it is dated ..., and this host's clock says ...` | Fix the clock that is wrong, and sign again. If yours was over an hour ahead, `quomodo-sign` gives the command that deletes the tag first. |
+| `... and Core read ... Deploy again` | A signature came in while Core was preparing the deploy. If it says so each time, Core is older than the agent: update it. |
 | `must be owned by uid 0` or `must not be writable` | `chown root:root` and `chmod go-w` the path it names. |
 | `... is damaged` | The host lost its record of the newest tag. Check on your own machine that the newest tag is yours, then delete the file it names. |

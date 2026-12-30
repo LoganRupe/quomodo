@@ -86,5 +86,6 @@ cover:
 - **Your own machine.** A touch approves what the signing command shows you.
   Malware there could show one thing and sign another.
 
-Tags and commits are named by git's hashes. For a SHA-1 repo that rests on
-git's collision detection. A repo made with `--object-format=sha256` works too.
+Tags and commits are named by git's hashes, which rests on git's detection of
+SHA-1 collisions. A repo made with `--object-format=sha256` can't be deployed
+from.
