@@ -60,7 +60,12 @@ pub struct DeployStackResponse {
   /// Files which could not be read, with the error as contents.
   pub remote_errors: Vec<FileContents>,
   /// Hash over file contents plus the hashes of the resolved secret values.
+  /// Leaves out executable bits, for a Core up to 0.8.10.
   pub contents_hash: Option<String>,
+  /// `contents_hash` with the executable bits counted. Unset by an agent
+  /// up to 0.8.10.
+  #[serde(default)]
+  pub modes_hash: Option<String>,
   /// The deployed commit hash
   pub commit_hash: Option<String>,
   /// The deployed commit message

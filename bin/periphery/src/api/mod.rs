@@ -102,6 +102,7 @@ impl Resolve<Args> for GetVersion {
   ) -> anyhow::Result<GetVersionResponse> {
     Ok(GetVersionResponse {
       version: env!("CARGO_PKG_VERSION").to_string(),
+      modes_hash: true,
     })
   }
 }

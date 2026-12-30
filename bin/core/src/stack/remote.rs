@@ -1,6 +1,6 @@
 //! Read a Stack's files out of Core's own clone of its repo.
 
-use std::path::PathBuf;
+use std::{collections::BTreeSet, path::PathBuf};
 
 use anyhow::Context;
 use formatting::format_serror;
@@ -19,6 +19,8 @@ pub struct RemoteStackContents {
   pub files: Vec<FileContents>,
   /// Binary or large files, hashed but not read into memory.
   pub blobs: Vec<quadlet::Blob>,
+  /// Paths among `files` and `blobs` with the executable bit.
+  pub executable: BTreeSet<String>,
   /// Files which could not be read, with the error as contents.
   pub errors: Vec<FileContents>,
   /// The quadlet units parsed from `files`.
@@ -59,6 +61,7 @@ pub async fn get_repo_stack_contents(
   let quadlet::StackDir {
     files,
     blobs,
+    executable,
     errors,
     // The agent reports these when it deploys.
     skipped_links: _,
@@ -87,6 +90,7 @@ pub async fn get_repo_stack_contents(
   Ok(RemoteStackContents {
     files,
     blobs,
+    executable,
     errors,
     units,
     hash,

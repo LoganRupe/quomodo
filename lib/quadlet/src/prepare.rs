@@ -67,6 +67,8 @@ pub struct Prepared {
   /// Relative path -> sha256 of a blob to copy verbatim from the run
   /// directory into the quadlet dir.
   pub blobs: BTreeMap<String, String>,
+  /// `StackDir::executable`. The agent sets it to plan restarts.
+  pub executable: BTreeSet<String>,
   /// Podman secret name -> value to create.
   pub secrets: BTreeMap<String, String>,
   /// Podman secret name -> sha256 of value.
