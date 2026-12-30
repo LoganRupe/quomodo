@@ -1506,7 +1506,7 @@ async fn quomodo_sign_hides_nothing() {
   // Reads as `Image=good` in a terminal that follows the control codes.
   host.write(
     "stacks/app/web.container",
-    "Image=evil\u{202e}\u{1b}[2K\rImage=good\n",
+    "Image=evil\u{202e}\u{1b}[2K\rImage=good\n# <U+000D> \\r\n",
   );
   std::fs::write(app.join("logo.png"), [0x89, b'P', 0xff]).unwrap();
   link("../../shared", "shared");
@@ -1527,7 +1527,8 @@ async fn quomodo_sign_hides_nothing() {
     "+shared by link",
     "=== run.sh (new, executable)",
     "-v1",
-    "+Image=evil\\u202e\\x1b[2K\\rImage=good",
+    "+Image=evil<U+202E><U+001B>[2K<U+000D>Image=good",
+    "+# <U+003C>U+000D> \\r\n",
     "3 bytes, sha256 ",
     "Not deployed: loop: ",
     "Not deployed: outside: ",

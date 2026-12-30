@@ -461,12 +461,13 @@ def last_signed(target):
 
 def show(text):
     """Text as it is, with anything that could hide or reorder it spelled
-    out."""
+    out, such as <U+000D>. So is the start of text that already reads so."""
     return "".join(
         c
-        if c in "\t " or unicodedata.category(c)[0] not in "CZ"
-        else c.encode("unicode_escape").decode()
-        for c in text
+        if (c in "\t " or unicodedata.category(c)[0] not in "CZ")
+        and not text.startswith("<U+", i)
+        else f"<U+{ord(c):04X}>"
+        for i, c in enumerate(text)
     )
 
 
