@@ -60,6 +60,8 @@ Core and the agent both need a release that has this, and the host needs `git`
    name = "app"
    repo = "https://git.example.com/me/infra"
    run_directory = "stacks/app"
+   # If the Stack has this on, on Core.
+   # skip_secret_interp = true
    ```
 
    The file, and every directory above it, must belong to root and be
@@ -110,7 +112,8 @@ reads them from git's own objects, follows symlinks as the agent does, and
 prints control characters as codes, so a file can't hide a line from you. The
 first time, it shows every file. Then it asks, once per Stack.
 
-What it shows is what you approve, so read it.
+What it shows is what you approve, so read it. A binary file, or one over
+1 MiB, shows as its size and sha256 only.
 
 - **Another branch or commit:** `--commit origin/next`.
 - **Going back:** sign the older commit again, with
@@ -124,10 +127,10 @@ A signature is a git tag, `quomodo/<host>/<stack>/<UTC time>`. Its message
 names the run directory. You can delete old ones. Keep the newest of each
 Stack: without it, the host has nothing to deploy.
 
-The webhook URLs in Core's UI don't change. For Stacks, Procedures and
-Actions, a pushed signature counts as a push to the branch the URL names, and
-a Stack's webhook only runs for its own signatures. If your git server filters
-its webhooks by branch, let `quomodo/*` tags through.
+The webhook URLs in Core's UI don't change. A signature the host accepts counts
+as a push to the branch a Procedure's or Action's URL names. A Stack's webhook
+only runs for its own signatures. If your git server filters its webhooks by
+branch, let `quomodo/*` tags through.
 
 ## What the host checks
 
@@ -139,15 +142,15 @@ and only that one. It refuses the deploy if:
   `require_pin` is on
 - the name inside the signed tag is not the name it was pushed under, so a
   signature for another host, Stack or time is no use
-- it is older than one the host accepted before, or dated over an hour ahead
-- its run directory, or the Stack's repo or run directory on Core, is not
-  what the policy says
+- it is older than one the host deployed before, or dated over an hour ahead
+- its run directory, or the Stack's repo, run directory or
+  `skip_secret_interp` on Core, is not what the policy says
 
 Then it clones the signed commit from the repo in the policy into a new
 directory only it can enter, and deploys from there. No hook, filter,
 submodule or leftover file from an earlier clone takes part, and
 `.gitattributes` changes nothing, so a Git LFS file is installed as its
-pointer.
+pointer. A symlink is followed only along paths in the commit.
 
 It refuses what Core could use to get round this:
 
@@ -203,7 +206,7 @@ way to log in that doesn't depend on either.
 | `Waiting for a signature` | Nothing is wrong. Run the command it shows. |
 | `Stack 'app' is not in this host's signed deploys policy` | Add it to the policy. |
 | `not in this host's signers` | Someone else signed the newest tag, or your new key isn't in the policy. Find out which. To delete the tag: `git push origin :refs/tags/<tag>`. |
-| `it is older than ..., which this host has already accepted` | The newest tag was deleted, or the git server is hiding it. Sign again. |
+| `it is older than ..., which this host has already deployed` | The newest tag was deleted, or the git server is hiding it. Sign again. |
 | `it is dated ..., and this host's clock says ...` | Fix the clock that is wrong, and sign again. |
 | `must be owned by uid 0` or `must not be writable` | `chown root:root` and `chmod go-w` the path it names. |
 | `... is damaged` | The host lost its record of the newest tag. Check on your own machine that the newest tag is yours, then delete the file it names. |

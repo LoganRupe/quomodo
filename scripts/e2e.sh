@@ -525,13 +525,21 @@ elif cmd == "update-stack":
 elif cmd == "create-repo":
     r = api("write", "CreateRepo", {"name": "e2e-repo", "config": {"server_id": SERVER, "git_provider": "$BRIDGE_IP:$GIT_PORT", "git_https": False, "repo": "e2e.git", "branch": "main"}})
     if "error" in r: raise SystemExit("CreateRepo failed: %s" % r["error"])
+elif cmd == "create-procedure":
+    r = api("write", "CreateProcedure", {"name": "e2e-signed-procedure", "config": {"webhook_secret": "e2e-hook-secret", "stages": [
+        {"name": "deploy", "enabled": True, "executions": [{"enabled": True, "execution": {"type": "BatchDeployStackIfChanged", "params": {"pattern": STACK}}}]}]}})
+    if "error" in r: raise SystemExit("CreateProcedure failed: %s" % r["error"])
+elif cmd == "procedure-runs":
+    print(api("read", "ListUpdates", {"query": {"operation": "RunProcedure"}})["updates"].__len__())
 elif cmd == "push-hook":
     # What a git server sends Core when the ref named is pushed.
     import hashlib, hmac
     body = json.dumps({"ref": sys.argv[2]}).encode()
     sig = "sha256=" + hmac.new(b"e2e-hook-secret", body, hashlib.sha256).hexdigest()
-    st = api("read", "GetStack", {"stack": STACK})
-    url = BASE + "/listener/github/stack/%s/deploy" % st["_id"]["\$oid"]
+    if sys.argv[3:] == ["procedure"]:
+        url = BASE + "/listener/github/procedure/%s/main" % api("read", "GetProcedure", {"procedure": "e2e-signed-procedure"})["_id"]["\$oid"]
+    else:
+        url = BASE + "/listener/github/stack/%s/deploy" % api("read", "GetStack", {"stack": STACK})["_id"]["\$oid"]
     urllib.request.urlopen(urllib.request.Request(url, data=body, headers={"x-hub-signature-256": sig}), timeout=30, context=TLS)
 elif cmd == "test-alerter":
     u = api("execute", "TestAlerter", {"alerter": "e2e-hook"})
@@ -1136,7 +1144,7 @@ Exec=sh -c 'echo $1; exec sleep infinity'
 WantedBy=multi-user.target
 UNIT
 }
-signed_unit v1; publish "signed v1"
+signed_unit v1; publish "signed v1"; V1=$($GIT rev-parse HEAD)
 # What someone who signs has: a clone, and a key. Throwaway keys in files
 # here. The agent's tests cover security keys.
 git clone -q "$WORK/git/e2e.git" "$WORK/laptop"
@@ -1185,14 +1193,19 @@ runs() { # <version> <when>
   for i in $(seq 1 60); do [ "$(running)" = "$1" ] && return; sleep 1; done
   tail -20 "$WORK/core.log"; fail "'$(running)' runs $2, expected $1"
 }
+newest_tag() { git -C "$WORK/git/e2e.git" for-each-ref --format='%(refname)' refs/tags/quomodo | tail -1; }
 sign "web-01/$SG_STACK=signed" >/dev/null || fail "quomodo-sign failed"
-$SG push-hook "$(git -C "$WORK/git/e2e.git" for-each-ref --format='%(refname)' refs/tags/quomodo | tail -1)"
+$SG push-hook "$(newest_tag)"
 runs v1 "after signing it"
 for i in $(seq 1 30); do [ "$($SG state)" = running ] && break; sleep 2; done
 [ "$($SG awaiting)" = no ] || fail "still awaiting a signature after a signed deploy"
 $SG DeployStackIfChanged | grep -q '"noop": true' || fail "a second DeployStackIfChanged redeployed the signed commit"
 echo "signed: the push webhook deployed v1"
 
+# Its secret can't be resolved, which matters to nobody before it is signed.
+signed_unit v2; sed -i '/^Image=/a Secret=[[E2E_MISSING]],type=env,target=X' "$WORK/git/work/signed/signed.container"
+publish "signed v2 with a missing secret"
+expect "Waiting for a signature" $SG try DeployStackIfChanged "{\"stack\": \"$SG_STACK\"}"
 signed_unit v2; publish "signed v2"
 $SG push-hook refs/heads/main
 expect "Waiting for a signature" $SG try DeployStackIfChanged "{\"stack\": \"$SG_STACK\"}"
@@ -1205,9 +1218,12 @@ echo "merged, not signed: v1 keeps running and restarts"
 KEY=other sign "web-01/$SG_STACK=signed" >/dev/null || fail "quomodo-sign failed with the other key"
 expect "not in this host's signers" $SG try DeployStack "{\"stack\": \"$SG_STACK\"}"
 expect "not in this host's signers" $SG try DeployStackIfChanged "{\"stack\": \"$SG_STACK\"}"
+$SG create-procedure
+$SG push-hook "$(newest_tag)" procedure
+sleep 5
+[ "$($SG procedure-runs)" = 0 ] || fail "a tag signed by another key ran a Procedure"
 drop_newest_tag() {
-  git -C "$WORK/git/e2e.git" for-each-ref --format='%(refname)' refs/tags/quomodo | tail -1 \
-    | xargs git -C "$WORK/git/e2e.git" update-ref -d
+  git -C "$WORK/git/e2e.git" update-ref -d "$(newest_tag)"
   git -C "$WORK/git/e2e.git" update-server-info
 }
 drop_newest_tag
@@ -1228,13 +1244,21 @@ KEY=spare; mkdir -p "$WORK/config/quomodo"; cat "$WORK/key.pub" "$WORK/spare.pub
 sign > "$WORK/sign.log" || { cat "$WORK/sign.log"; fail "quomodo-sign with the spare key failed"; }
 unset KEY
 grep -q -- "-Exec=sh -c 'echo v1" "$WORK/sign.log" && grep -q "+Exec=sh -c 'echo v2" "$WORK/sign.log" || { cat "$WORK/sign.log"; fail "quomodo-sign did not show the diff since v1"; }
-$SG DeployStackIfChanged
+$SG push-hook "$(newest_tag)" procedure
 runs v2 "after signing it"
+[ "$($SG procedure-runs)" = 1 ] || fail "the signature ran the Procedure $($SG procedure-runs) times"
 drop_newest_tag
-expect "already accepted" $SG try DeployStack "{\"stack\": \"$SG_STACK\"}"
+expect "already deployed" $SG try DeployStack "{\"stack\": \"$SG_STACK\"}"
 runs v2 "after an older tag was offered"
 hexec sh -c 'ls -A /var/lib/quomodo/signed/work' | grep -q . && fail "a signed checkout was left behind"
-echo "v2 signed with the spare key deployed, v1's older tag refused"
+echo "v2 signed with the spare key deployed by a Procedure's webhook, v1's older tag refused"
+
+# Back to v1, while v2 is what runs and what the branch holds.
+sign --commit "$V1" "web-01/$SG_STACK" >/dev/null || fail "quomodo-sign failed for an older commit"
+$SG push-hook "$(newest_tag)"
+runs v1 "after signing the older commit again"
+[ "$($SG awaiting)" = "web-01/$SG_STACK=signed" ] || fail "v2 does not show as awaiting a signature after going back"
+echo "going back: v1 signed again, and the push webhook deployed it"
 
 # The rootless agent, with a policy alice could change, then root's.
 hexec sh -c "install -o alice -m 644 /etc/quomodo/signed-deploys.toml /home/alice/policy.toml
