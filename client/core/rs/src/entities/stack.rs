@@ -70,6 +70,11 @@ pub struct StackListItemInfo {
   pub deployed_hash: Option<String>,
   /// Latest short commit hash, or null.
   pub latest_hash: Option<String>,
+  /// Set while the latest files wait for a signature, on a Server that
+  /// only takes signed deploys. It is what `quomodo-sign` takes to sign
+  /// them.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub awaiting_signature: Option<String>,
   /// CPU and memory summed over the stack's running containers,
   /// including pod members.
   #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -150,6 +155,11 @@ pub struct StackInfo {
   pub latest_hash: Option<String>,
   /// Latest commit message, or null
   pub latest_message: Option<String>,
+  /// Set while the latest files wait for a signature, on a Server that
+  /// only takes signed deploys. It is what `quomodo-sign` takes to sign
+  /// them. This is updated whenever the stack cache refreshes.
+  #[serde(default)]
+  pub awaiting_signature: Option<String>,
 }
 
 #[typeshare(serialized_as = "Partial<StackConfig>")]

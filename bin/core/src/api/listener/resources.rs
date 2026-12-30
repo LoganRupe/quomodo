@@ -24,7 +24,9 @@ use crate::{
   resource,
 };
 
-use super::{ANY_BRANCH, ListenerLockCache, coalesce::Coalescer};
+use super::{
+  ANY_BRANCH, ListenerLockCache, coalesce::Coalescer, signed_stack,
+};
 
 /// Coalesces webhook runs per resource and execution, so a burst of
 /// pushes gives at most one run in progress and one pending rather
@@ -274,7 +276,13 @@ pub async fn handle_stack_webhook_inner<
       .branch
   };
 
-  if !B::branch_matches(&body, &branch)? {
+  let matches =
+    match B::extract_branch(&body)?.as_deref().and_then(signed_stack)
+    {
+      Some(signed) => signed == stack.name,
+      None => B::branch_matches(&body, &branch)?,
+    };
+  if !matches {
     return Ok(());
   }
 
@@ -426,6 +434,10 @@ pub async fn handle_procedure_webhook<B: super::ExtractBranch>(
   }
 
   if target_branch != ANY_BRANCH
+    && B::extract_branch(&body)?
+      .as_deref()
+      .and_then(signed_stack)
+      .is_none()
     && !B::branch_matches(&body, target_branch)?
   {
     return Ok(());
@@ -521,7 +533,7 @@ fn action_webhook_args<B: super::ExtractBranch>(
     let branch = branch
       .as_deref()
       .context("Webhook payload has no ref for branch filtering")?;
-    if branch != target_branch {
+    if branch != target_branch && signed_stack(branch).is_none() {
       debug!(
         "Ignoring webhook | push to branch '{branch}' does not match expected branch '{target_branch}'"
       );
@@ -570,6 +582,19 @@ mod tests {
     );
     assert!(B::branch_matches(push, "main").unwrap());
     assert!(!B::branch_matches(push, "other").unwrap());
+
+    // What quomodo-sign pushes counts as a push to any branch.
+    let signed =
+      r#"{"ref":"refs/tags/quomodo/web-01/app/20260101T000000Z"}"#;
+    assert!(
+      action_webhook_args::<B>(signed, "main").unwrap().is_some()
+    );
+    let branch = B::extract_branch(signed).unwrap().unwrap();
+    assert_eq!(signed_stack(&branch), Some("app"));
+    for other in ["main", "refs/tags/v1", "refs/tags/quomodo/web-01"]
+    {
+      assert_eq!(signed_stack(other), None);
+    }
 
     for invalid in ["{", r#"{"ref":42}"#, r#"{"ref":[]}"#] {
       assert!(action_webhook_args::<B>(invalid, ANY_BRANCH).is_err());

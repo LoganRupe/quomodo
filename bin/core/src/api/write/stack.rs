@@ -15,7 +15,10 @@ use mogh_resolver::Resolve;
 use crate::{
   permission::get_check_permissions,
   resource,
-  stack::remote::{RemoteStackContents, get_repo_stack_contents},
+  stack::{
+    remote::{RemoteStackContents, get_repo_stack_contents},
+    signed::{SignedStack, check_awaiting_signature},
+  },
   state::db_client,
 };
 
@@ -143,10 +146,11 @@ impl Resolve<WriteArgs> for RefreshStackCache {
 const MAX_INFO_BYTES: usize = 15 * 1024 * 1024;
 
 /// Pull the stack repo into Core's cache, read the stack directory,
-/// and store the latest files / units / commit on the Stack.
+/// and store the latest files / units / commit on the Stack. Also returns
+/// what the agent has a signature for, if it took asking.
 pub async fn refresh_stack_cache(
   stack: &Stack,
-) -> anyhow::Result<RemoteStackContents> {
+) -> anyhow::Result<(RemoteStackContents, Option<SignedStack>)> {
   let repo = if !stack.config.linked_repo.is_empty() {
     resource::get::<Repo>(&stack.config.linked_repo)
       .await?
@@ -157,11 +161,24 @@ pub async fn refresh_stack_cache(
 
   if stack.config.repo.is_empty() && repo.is_none() {
     // Nothing to read without a repo
-    return Ok(RemoteStackContents::default());
+    return Ok(Default::default());
   }
 
   let contents =
     get_repo_stack_contents(stack, repo.as_ref()).await?;
+
+  // The latest files are worth storing even if the agent can't be asked.
+  // A deploy asks again, and reports the error.
+  let (awaiting_signature, signed) =
+    check_awaiting_signature(stack, repo.as_ref(), &contents)
+      .await
+      .unwrap_or_else(|e| {
+        warn!(
+          "Failed to check the signature of Stack {} | {e:#}",
+          stack.name
+        );
+        (stack.info.awaiting_signature.clone(), None)
+      });
 
   let info = StackInfo {
     deployed_units: stack.info.deployed_units.clone(),
@@ -174,6 +191,7 @@ pub async fn refresh_stack_cache(
     remote_errors: Some(contents.errors.clone()),
     latest_hash: contents.hash.clone(),
     latest_message: contents.message.clone(),
+    awaiting_signature,
   };
 
   let info = to_document(&info)
@@ -203,5 +221,5 @@ pub async fn refresh_stack_cache(
     .await
     .context("failed to update stack info on db")?;
 
-  Ok(contents)
+  Ok((contents, signed))
 }

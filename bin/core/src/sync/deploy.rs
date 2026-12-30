@@ -245,6 +245,15 @@ fn build_cache_for_stack<'a>(
       .curr;
     let state = status.state;
 
+    // Deploying would only say it waits for a signature. One that was
+    // deployed and is no longer running still gets its signed commit.
+    let awaiting_signature =
+      original.info.awaiting_signature.is_some();
+    if awaiting_signature && original.info.deployed_units.is_none() {
+      cache.insert(target, None);
+      return Ok(());
+    }
+
     match state {
       StackState::Unknown => {
         // Can't do anything with unknown state
@@ -256,7 +265,8 @@ fn build_cache_for_stack<'a>(
         if let (Some(deployed_contents), Some(remote_contents)) = (
           &original.info.deployed_contents,
           &original.info.remote_contents,
-        ) {
+        ) && !awaiting_signature
+        {
           for file in remote_contents {
             match deployed_contents
               .iter()
@@ -404,4 +414,72 @@ fn get_after_as_resource_targets(
     })
     .collect::<anyhow::Result<Vec<_>>>()
     .context("Invalid 'after' list")
+}
+
+#[cfg(test)]
+mod tests {
+  use komodo_client::entities::FileContents;
+
+  use super::*;
+  use crate::state::{CachedStackStatus, History};
+
+  #[tokio::test]
+  async fn leaves_a_stack_that_waits_for_a_signature() {
+    let files = |contents: &str| {
+      Some(vec![FileContents {
+        path: String::from("web.container"),
+        contents: contents.to_string(),
+      }])
+    };
+    let deploys = async |deployed: bool, awaiting: bool, state| {
+      let mut stack = Stack {
+        id: Uuid::new_v4().to_string(),
+        name: String::from("app"),
+        ..Default::default()
+      };
+      stack.info.remote_contents = files("new");
+      if deployed {
+        stack.info.deployed_contents = files("old");
+        stack.info.deployed_units = Some(Vec::new());
+      }
+      stack.info.awaiting_signature =
+        awaiting.then(|| String::from("web-01/app=app"));
+      let status = History {
+        curr: CachedStackStatus {
+          state,
+          ..Default::default()
+        },
+        prev: None,
+      };
+      stack_status_cache()
+        .insert(stack.id.clone(), status.into())
+        .await;
+      let toml = ResourceToml {
+        name: stack.name.clone(),
+        description: String::new(),
+        template: false,
+        tags: Vec::new(),
+        deploy: true,
+        after: Vec::new(),
+        config: Default::default(),
+      };
+      !build_deploy_cache(SyncDeployParams {
+        stacks: &[toml],
+        stack_map: &HashMap::from([(stack.name.clone(), stack)]),
+      })
+      .await
+      .unwrap()
+      .is_empty()
+    };
+    use StackState::*;
+    for (deployed, state) in
+      [(true, Running), (true, Unhealthy), (false, Down)]
+    {
+      assert!(deploys(deployed, false, state).await);
+    }
+    assert!(!deploys(true, true, Running).await);
+    assert!(!deploys(false, true, Down).await);
+    // The signed commit it had can still bring it back up.
+    assert!(deploys(true, true, Unhealthy).await);
+  }
 }

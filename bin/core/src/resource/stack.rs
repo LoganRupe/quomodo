@@ -182,6 +182,7 @@ impl super::KomodoResource for Stack {
         branch,
         latest_hash: stack.info.latest_hash,
         deployed_hash: stack.info.deployed_hash,
+        awaiting_signature: stack.info.awaiting_signature,
         usage,
       },
     }

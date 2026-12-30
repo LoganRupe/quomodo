@@ -1,4 +1,3 @@
-use ::quadlet as quadlet_lib;
 use anyhow::{Context, anyhow};
 use database::mungos::{
   by_id::find_one_by_id,
@@ -28,7 +27,14 @@ use crate::{
   permission::get_check_permissions,
   resource,
   secrets::resolve_stack_secrets,
-  stack::{execute::execute_stack_units, setup_stack_execution},
+  stack::{
+    execute::execute_stack_units,
+    remote::RemoteStackContents,
+    setup_stack_execution,
+    signed::{
+      files_hash, get_signed_stack, takes_only_signed, waiting_log,
+    },
+  },
   state::{action_states, db_client, stack_status_cache},
 };
 
@@ -143,9 +149,39 @@ impl Resolve<ExecuteArgs> for DeployStack {
 
     // Read the latest files from Core's clone so the secret
     // references can be resolved before the agent deploys.
-    let contents = refresh_stack_cache(&stack)
+    let (latest, signed) = refresh_stack_cache(&stack)
       .await
       .context("Failed to refresh stack files before deploy")?;
+
+    // A host that only takes signed deploys deploys its signed commit,
+    // not the latest. `None` if the host is not one.
+    let signed = if !takes_only_signed(&stack).await {
+      None
+    } else if signed.is_some() {
+      signed
+    } else {
+      get_signed_stack(&stack, repo.as_ref(), &latest)
+        .await?
+        .into()
+    };
+    let sign = signed.as_ref().map(|signed| signed.sign.clone());
+    let signed = match signed.map(|signed| signed.contents) {
+      Some(None) => {
+        // Nothing is wrong, so this is no failure. A Procedure or Action
+        // that deploys other Stacks too carries on.
+        update.logs.push(waiting_log(
+          "Nothing is signed for this Stack yet, so nothing was deployed.",
+          &sign.unwrap_or_default(),
+        ));
+        update.finalize();
+        drop(action_guard);
+        update_update(update.clone()).await?;
+        return Ok(update);
+      }
+      Some(contents) => contents,
+      None => None,
+    };
+    let contents = signed.as_ref().unwrap_or(&latest);
     if !contents.errors.is_empty() {
       return Err(
         anyhow!(
@@ -188,6 +224,7 @@ impl Resolve<ExecuteArgs> for DeployStack {
         replacers.insert((value.clone(), format!("[[{name}]]")));
       }
     }
+    let core_contents_hash = contents.contents_hash(&resolved.hashes);
 
     let quadlet::DeployStackResponse {
       logs,
@@ -213,6 +250,19 @@ impl Resolve<ExecuteArgs> for DeployStack {
       .await?;
 
     update.logs.extend(logs);
+
+    let latest_is_signed = signed
+      .as_ref()
+      .is_none_or(|signed| files_hash(signed) == files_hash(&latest));
+    if deployed
+      && !latest_is_signed
+      && let Some(sign) = &sign
+    {
+      update.logs.push(waiting_log(
+        "The signed commit was deployed, which is not the latest.",
+        sign,
+      ));
+    }
 
     let update_info = async {
       let latest_units = if units.is_empty() {
@@ -245,7 +295,7 @@ impl Resolve<ExecuteArgs> for DeployStack {
         )
       };
 
-      let info = StackInfo {
+      let mut info = StackInfo {
         deployed_units,
         deployed_contents,
         deployed_contents_hash,
@@ -256,7 +306,18 @@ impl Resolve<ExecuteArgs> for DeployStack {
         remote_errors: Some(remote_errors),
         latest_hash: commit_hash,
         latest_message: commit_message,
+        awaiting_signature: None,
       };
+      if let Some(signed) = signed {
+        set_signed_info(
+          &mut info,
+          deployed,
+          signed,
+          core_contents_hash,
+          latest,
+          sign.filter(|_| !latest_is_signed),
+        );
+      }
 
       let info = to_document(&info)
         .context("Failed to serialize stack info to bson")?;
@@ -293,6 +354,37 @@ impl Resolve<ExecuteArgs> for DeployStack {
 
     Ok(update)
   }
+}
+
+/// The agent reports on the commit it deployed. On a host that only takes
+/// signed deploys, that is not the latest one.
+fn set_signed_info(
+  info: &mut StackInfo,
+  deployed: bool,
+  signed: RemoteStackContents,
+  signed_contents_hash: Option<String>,
+  latest: RemoteStackContents,
+  awaiting_signature: Option<String>,
+) {
+  if deployed {
+    // Core compares both with what it reads from its own clone, where a
+    // short hash can be longer and git attributes apply. Unless a newer
+    // tag was pushed after Core asked, and the agent deployed that.
+    if let (Some(hash), Some(agent_hash)) =
+      (&signed.hash, &info.deployed_hash)
+      && (hash.starts_with(agent_hash)
+        || agent_hash.starts_with(hash))
+    {
+      info.deployed_hash = signed.hash;
+      info.deployed_contents_hash = signed_contents_hash;
+    }
+    info.awaiting_signature = awaiting_signature;
+  }
+  info.latest_units = latest.units;
+  info.remote_contents = Some(latest.files);
+  info.remote_errors = Some(latest.errors);
+  info.latest_hash = latest.hash;
+  info.latest_message = latest.message;
 }
 
 impl super::BatchExecute for BatchDeployStackIfChanged {
@@ -426,7 +518,7 @@ pub async fn decide_if_changed(
     return Ok(IfChanged::Skip(update));
   }
 
-  let contents = refresh_stack_cache(&stack).await?;
+  let (latest, signed) = refresh_stack_cache(&stack).await?;
   let stack = resource::get::<Stack>(&stack.id).await?;
 
   let state = stack_status_cache()
@@ -435,37 +527,47 @@ pub async fn decide_if_changed(
     .map(|s| s.curr.state)
     .unwrap_or_default();
 
-  // Hash the latest files together with the resolved secret values,
-  // so a rotated secret also counts as a change.
-  let latest_hash = if contents.errors.is_empty()
-    && !contents.files.is_empty()
+  if state == StackState::Running
+    && is_deployed(&stack, &latest).await?
   {
-    let resolved = if stack.config.skip_secret_interp {
-      Default::default()
-    } else {
-      resolve_stack_secrets(&stack, &contents.files, &contents.blobs)
-        .await?
-    };
-    Some(quadlet_lib::contents_hash(
-      &contents.files,
-      &contents.blobs,
-      &resolved.hashes,
-    ))
-  } else {
-    None
-  };
-
-  let unchanged = latest_hash.is_some()
-    && latest_hash == stack.info.deployed_contents_hash
-    && state == StackState::Running;
-
-  if unchanged {
     update.push_simple_log(
       "Diff stack files",
       String::from("Deploy cancelled after no changes detected."),
     );
     update.finalize();
     return Ok(IfChanged::Skip(update));
+  }
+
+  // A host that only takes signed deploys would deploy its signed commit.
+  if takes_only_signed(&stack).await {
+    let signed = match signed {
+      Some(signed) => signed,
+      None => {
+        let repo = if stack.config.linked_repo.is_empty() {
+          None
+        } else {
+          resource::get::<Repo>(&stack.config.linked_repo)
+            .await?
+            .into()
+        };
+        get_signed_stack(&stack, repo.as_ref(), &latest).await?
+      }
+    };
+    let waiting = match &signed.contents {
+      None => true,
+      Some(contents) => {
+        state == StackState::Running
+          && is_deployed(&stack, contents).await?
+      }
+    };
+    if waiting {
+      update.logs.push(waiting_log(
+        "Nothing new is signed for this Stack, so nothing was deployed.",
+        &signed.sign,
+      ));
+      update.finalize();
+      return Ok(IfChanged::Skip(update));
+    }
   }
 
   // Don't actually send it here, let the handler send it after it can set action state.
@@ -480,6 +582,27 @@ pub async fn decide_if_changed(
     },
     update,
   ))
+}
+
+/// Whether these files are what is deployed. The resolved secret values
+/// are part of the hash, so a rotated secret also counts as a change.
+async fn is_deployed(
+  stack: &Stack,
+  contents: &RemoteStackContents,
+) -> anyhow::Result<bool> {
+  if files_hash(contents).is_none() {
+    return Ok(false);
+  }
+  let resolved = if stack.config.skip_secret_interp {
+    Default::default()
+  } else {
+    resolve_stack_secrets(stack, &contents.files, &contents.blobs)
+      .await?
+  };
+  Ok(
+    contents.contents_hash(&resolved.hashes)
+      == stack.info.deployed_contents_hash,
+  )
 }
 
 impl super::BatchExecute for BatchPullStack {
@@ -796,6 +919,7 @@ impl Resolve<ExecuteArgs> for DestroyStack {
         remote_errors: stack.info.remote_errors,
         latest_hash: stack.info.latest_hash,
         latest_message: stack.info.latest_message,
+        awaiting_signature: stack.info.awaiting_signature,
       };
       if let Err(e) = async {
         let info = to_document(&info)
@@ -829,5 +953,62 @@ impl Resolve<ExecuteArgs> for DestroyStack {
     update_update(update.clone()).await?;
 
     Ok(update)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn a_signed_deploy_keeps_the_latest_apart_from_the_deployed() {
+    let contents = |hash: &str| RemoteStackContents {
+      hash: Some(hash.to_string()),
+      message: Some(format!("message {hash}")),
+      ..Default::default()
+    };
+    let after = |deployed: bool, agent_hash: &str| {
+      let mut info = StackInfo {
+        deployed_hash: Some(agent_hash.to_string()),
+        deployed_contents_hash: Some(String::from("agent")),
+        latest_hash: Some(agent_hash.to_string()),
+        ..Default::default()
+      };
+      set_signed_info(
+        &mut info,
+        deployed,
+        contents("aaaaaaaaa"),
+        Some(String::from("core")),
+        contents("bbbbbbbbb"),
+        Some(String::from("web-01/app")),
+      );
+      assert_eq!(info.latest_hash.as_deref(), Some("bbbbbbbbb"));
+      assert_eq!(
+        info.latest_message.as_deref(),
+        Some("message bbbbbbbbb")
+      );
+      (
+        info.deployed_hash.unwrap(),
+        info.deployed_contents_hash.unwrap(),
+        info.awaiting_signature.is_some(),
+      )
+    };
+    let expect = |hash: &str, contents: &str, awaiting| {
+      (hash.to_string(), contents.to_string(), awaiting)
+    };
+    assert_eq!(
+      after(true, "aaaaaaa"),
+      expect("aaaaaaaaa", "core", true)
+    );
+    // The agent found a newer tag than the one Core asked about.
+    assert_eq!(
+      after(true, "ccccccc"),
+      expect("ccccccc", "agent", true)
+    );
+    // A failed deploy leaves what was deployed before.
+    assert_eq!(
+      after(false, "aaaaaaa"),
+      expect("aaaaaaa", "agent", false)
+    );
   }
 }

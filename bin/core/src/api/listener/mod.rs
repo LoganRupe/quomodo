@@ -63,6 +63,17 @@ trait ExtractBranch {
   }
 }
 
+/// The Stack a push of `ref_name` signed, if it is one of the tags
+/// `quomodo-sign` pushes. Signing lets the merged commit deploy, so it
+/// triggers what a push to the branch would.
+fn signed_stack(ref_name: &str) -> Option<&str> {
+  ref_name
+    .strip_prefix("refs/tags/quomodo/")?
+    .split('/')
+    // <host>/<stack>/<time>
+    .nth(1)
+}
+
 /// For Procedures and Actions, incoming webhook
 /// can be triggered by any branch by using `__ANY__`
 /// as the branch in the webhook URL.

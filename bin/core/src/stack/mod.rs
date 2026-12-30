@@ -13,6 +13,7 @@ use crate::{
 
 pub mod execute;
 pub mod remote;
+pub mod signed;
 
 /// Get the Stack and its Server, checking permissions
 /// and that the Server is reachable.
