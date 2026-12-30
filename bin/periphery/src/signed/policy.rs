@@ -33,6 +33,10 @@ pub struct StackPolicy {
   pub repo: String,
   /// Relative to the repo root. `/` for the root itself.
   pub run_directory: String,
+  /// Install the files without filling in secrets, as the Stack's own
+  /// setting on Core says.
+  #[serde(default)]
+  pub skip_secret_interp: bool,
 }
 
 #[derive(Debug)]
@@ -41,7 +45,7 @@ pub struct Policy {
   pub host: String,
   pub signers: Vec<Signer>,
   pub require_pin: bool,
-  stacks: Vec<StackPolicy>,
+  pub stacks: Vec<StackPolicy>,
 }
 
 impl Policy {
@@ -161,6 +165,13 @@ impl Policy {
         "Core's run directory is '{}', this host's policy says '{}'",
         config.run_directory,
         policy.run_directory
+      ));
+    }
+    if config.skip_secret_interp != policy.skip_secret_interp {
+      return Err(anyhow!(
+        "skip_secret_interp is {} on Core, {} in this host's policy",
+        config.skip_secret_interp,
+        policy.skip_secret_interp
       ));
     }
     Ok(policy)

@@ -95,14 +95,97 @@ pub fn read_stack_dir(
   let repo_root = repo_root.canonicalize().with_context(|| {
     format!("Repo does not exist: {}", repo_root.display())
   })?;
-  read_dir(run_directory, Some(&repo_root), MAX_STACK_BYTES)
+  read_dir(run_directory, Links::Inside(&repo_root), MAX_STACK_BYTES)
+}
+
+/// `read_stack_dir` for a signed commit, by the rule `quomodo-sign` shows
+/// its files with: a symlink is followed only along what the commit holds.
+/// One that leaves the repo or enters `.git` on the way is skipped, even
+/// if it comes back.
+pub fn read_signed_dir(
+  repo_root: &Path,
+  run_directory: &Path,
+) -> anyhow::Result<StackDir> {
+  let repo_root = repo_root.canonicalize().with_context(|| {
+    format!("Repo does not exist: {}", repo_root.display())
+  })?;
+  read_dir(
+    run_directory,
+    Links::Committed(&repo_root),
+    MAX_STACK_BYTES,
+  )
 }
 
 /// `read_stack_dir` for a stack already installed on the host, with no
 /// limit: one from before the limit can still be stopped and destroyed.
 /// Follows no symlinks: a deploy only writes regular files.
 pub fn read_installed_dir(dir: &Path) -> anyhow::Result<StackDir> {
-  read_dir(dir, None, usize::MAX)
+  read_dir(dir, Links::Skip, usize::MAX)
+}
+
+/// Which symlinks to follow.
+#[derive(Clone, Copy)]
+enum Links<'a> {
+  Skip,
+  /// Those that end inside this canonical path.
+  Inside(&'a Path),
+  /// Those that never leave it, nor enter `.git`.
+  Committed(&'a Path),
+}
+
+/// Where the symlink at `link` leads, one step at a time. An error if a step
+/// is not in the commit checked out at `repo_root`.
+fn walk_link(
+  repo_root: &Path,
+  link: &Path,
+) -> Result<PathBuf, String> {
+  let (Some(dir), Some(name)) = (link.parent(), link.file_name())
+  else {
+    return Err("has no name".to_string());
+  };
+  let mut path = dir
+    .canonicalize()
+    .map_err(|e| format!("cannot resolve its directory: {e}"))?;
+  let mut todo = vec![name.to_os_string()];
+  let mut links = 0;
+  while let Some(part) = todo.pop() {
+    if part == ".." {
+      if path == repo_root {
+        return Err("points outside the repo".to_string());
+      }
+      path.pop();
+      continue;
+    }
+    if part == ".git" {
+      return Err("points inside .git".to_string());
+    }
+    path.push(part);
+    let is_link = std::fs::symlink_metadata(&path)
+      .map_err(|e| format!("cannot resolve its target: {e}"))?
+      .is_symlink();
+    if !is_link {
+      continue;
+    }
+    let target = std::fs::read_link(&path)
+      .map_err(|e| format!("cannot read its target: {e}"))?;
+    path.pop();
+    links += 1;
+    if links > 40 {
+      return Err("goes through too many links".to_string());
+    }
+    for component in target.components().rev() {
+      match component {
+        Component::Normal(_) | Component::ParentDir => {
+          todo.push(component.as_os_str().to_os_string())
+        }
+        Component::CurDir => {}
+        Component::RootDir | Component::Prefix(_) => {
+          return Err("points outside the repo".to_string());
+        }
+      }
+    }
+  }
+  Ok(path)
 }
 
 /// Where the symlink at `link` leads, or why it is not followed.
@@ -140,10 +223,9 @@ fn resolve_link(
   Ok(file_type)
 }
 
-/// Follows symlinks inside `repo_root`, or none without it.
 fn read_dir(
   run_directory: &Path,
-  repo_root: Option<&Path>,
+  links: Links,
   max_bytes: usize,
 ) -> anyhow::Result<StackDir> {
   let run_directory =
@@ -185,10 +267,19 @@ fn read_dir(
       let Ok(mut file_type) = entry.file_type() else {
         continue;
       };
-      if file_type.is_symlink()
-        && let Some(repo_root) = repo_root
-      {
-        match resolve_link(repo_root, &run_directory, &path) {
+      let followed = match links {
+        Links::Inside(repo_root) if file_type.is_symlink() => {
+          Some(resolve_link(repo_root, &run_directory, &path))
+        }
+        Links::Committed(repo_root) if file_type.is_symlink() => {
+          Some(walk_link(repo_root, &path).and_then(|_| {
+            resolve_link(repo_root, &run_directory, &path)
+          }))
+        }
+        _ => None,
+      };
+      if let Some(followed) = followed {
+        match followed {
           Ok(target) => file_type = target,
           Err(reason) => {
             let skipped =
@@ -461,6 +552,26 @@ mod tests {
       ]
     );
 
+    // A signed commit's links are followed the same way, except one that
+    // leaves what was committed and comes back.
+    let signed = read_signed_dir(&repo, &app).unwrap();
+    assert_eq!(signed.files.len(), read.files.len());
+    assert_eq!(signed.blobs, read.blobs);
+    assert_eq!(signed.skipped_links.len(), skipped.len());
+    for (name, target) in [
+      ("through-git", "../.git/../relay/relay.container".into()),
+      ("above", "../../repo/relay/relay.container".into()),
+      ("absolute", repo.join("relay/relay.container")),
+    ] {
+      let link = app.join(name);
+      std::os::unix::fs::symlink(target, &link).unwrap();
+      let files = read_stack_dir(&repo, &app).unwrap().files.len();
+      assert_eq!(files, read.files.len() + 1, "{name}");
+      let signed = read_signed_dir(&repo, &app).unwrap();
+      assert_eq!(signed.files.len(), read.files.len(), "{name}");
+      std::fs::remove_file(link).unwrap();
+    }
+
     // An installed stack's directory follows none.
     let installed = read_installed_dir(&app).unwrap();
     assert_eq!(installed.files.len(), 1);
@@ -492,8 +603,9 @@ mod tests {
     let dir = test_dir("cap-count");
     std::fs::create_dir(dir.join("empty")).unwrap();
     std::fs::write(dir.join("file"), "").unwrap();
-    assert!(read_dir(&dir, None, 2 * ENTRY_BYTES).is_err());
-    assert!(read_dir(&dir, None, 3 * ENTRY_BYTES).is_ok());
+    let read = |max| read_dir(&dir, Links::Skip, max);
+    assert!(read(2 * ENTRY_BYTES).is_err());
+    assert!(read(3 * ENTRY_BYTES).is_ok());
     std::fs::remove_dir_all(&dir).unwrap();
   }
 }

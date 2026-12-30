@@ -13,8 +13,8 @@ use mogh_resolver::Resolve as _;
 use periphery_client::api::git::{CloneRepo, PullOrCloneRepo};
 pub use quadlet::{
   ParsedUnit, StackDir, contents_hash, parse_units,
-  read_installed_dir, read_stack_dir, resolve_run_directory,
-  secret_prefix, sha256_hex, unit, units_only,
+  read_installed_dir, read_signed_dir, read_stack_dir,
+  resolve_run_directory, secret_prefix, sha256_hex, unit, units_only,
 };
 
 use crate::{api::Args, config::periphery_config};
@@ -152,7 +152,7 @@ pub async fn pull_or_clone_stack(
     run_directory,
     commit_hash: res.res.commit_hash,
     commit_message: res.res.commit_message,
-    _signed: None,
+    signed: None,
   }))
 }
 
@@ -161,8 +161,8 @@ pub struct PulledStack {
   pub run_directory: PathBuf,
   pub commit_hash: Option<String>,
   pub commit_message: Option<String>,
-  /// Keeps a signed checkout until the deploy is done with it.
-  pub _signed: Option<crate::signed::Guard>,
+  /// Set for a signed checkout, and keeps it until the deploy is done.
+  pub signed: Option<crate::signed::Guard>,
 }
 
 /// Read the run directory off the async runtime. See `quadlet::read`.
@@ -171,8 +171,13 @@ pub async fn read_stack_files(
 ) -> anyhow::Result<StackDir> {
   let repo_root = pulled.repo_root.clone();
   let run_directory = pulled.run_directory.clone();
+  let read = if pulled.signed.is_some() {
+    read_signed_dir
+  } else {
+    read_stack_dir
+  };
   tokio::task::spawn_blocking(move || {
-    read_stack_dir(&repo_root, &run_directory)
+    read(&repo_root, &run_directory)
   })
   .await
   .context("Stack directory reader panicked")?

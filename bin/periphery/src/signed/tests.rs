@@ -465,7 +465,7 @@ fn refuses_what_core_changed() {
     command: String::from("id"),
     ..Default::default()
   };
-  let refusals: [Refusal<Stack>; 9] = [
+  let refusals: [Refusal<Stack>; 10] = [
     (&|s| s.name = "other".into(), "not in this host's"),
     (&|s| s.name = "App".into(), "not in this host's"),
     (&|s| s.config.run_directory = "".into(), "run directory"),
@@ -481,11 +481,22 @@ fn refuses_what_core_changed() {
     (&|s| s.config.git_https = false, "repo"),
     (&|s| s.config.pre_deploy = command(), "pre deploy command"),
     (&|s| s.config.post_deploy = command(), "post deploy command"),
+    (
+      &|s| s.config.skip_secret_interp = true,
+      "skip_secret_interp",
+    ),
   ];
   for (change, expected) in refusals {
     let e = error(check(change));
     assert!(e.contains(expected), "{e}");
   }
+
+  // Unless the host's policy says so too.
+  let text = policy_text(&[&TestKey::ed25519()], REPO);
+  let skips = load(&format!("{text}skip_secret_interp = true"));
+  let mut skipped = stack();
+  skipped.config.skip_secret_interp = true;
+  skips.unwrap().stack(&skipped, None).unwrap();
 
   // Through a linked Repo.
   let linked = |change: &dyn Fn(&mut Repo)| {
@@ -511,6 +522,19 @@ fn refuses_what_core_changed() {
     let e = error(linked(change));
     assert!(e.contains(expected), "{e}");
   }
+}
+
+#[test]
+fn the_command_to_sign_with_can_be_pasted() {
+  let target = |directory: &str| {
+    let text = policy_text(&[&TestKey::ed25519()], REPO)
+      .replace("stacks/app", directory);
+    let policy = load(&text).unwrap();
+    sign_target(&policy, &policy.stacks[0])
+  };
+  assert_eq!(target("stacks/app-1"), "web-01/app=stacks/app-1");
+  assert_eq!(target("a b;id"), "'web-01/app=a b;id'");
+  assert_eq!(target("it's $x"), r"'web-01/app=it'\''s $x'");
 }
 
 #[test]
@@ -739,6 +763,15 @@ impl Host {
     Ok(pulled.map(|pulled| (pulled, logs)))
   }
 
+  /// The commit Core is told a deploy would take.
+  async fn asked(&self) -> String {
+    self.git(&["update-server-info"]);
+    let policy = self.signed.policy().unwrap();
+    let stack = policy.stack(&self.stack(), None).unwrap();
+    let newest = self.signed.newest(&policy, stack, None).await;
+    newest.unwrap().unwrap().commit
+  }
+
   /// Deploy, and read back the unit file.
   async fn deployed(&self) -> String {
     let (pulled, _) = self.deploy().await.unwrap().unwrap();
@@ -819,6 +852,12 @@ async fn deploys_only_what_is_signed() {
   let e = host.refused().await;
   assert!(e.contains("older than 20260102T000000Z"), "{e}");
   host.sign("20260103T000000Z", &v1);
+  assert_eq!(host.deployed().await, "v1");
+
+  // Core asking is not a deploy, so it leaves no record.
+  host.sign("20260104T000000Z", &v2);
+  assert_eq!(host.asked().await, v2);
+  host.git(&["tag", "-d", "quomodo/web-01/app/20260104T000000Z"]);
   assert_eq!(host.deployed().await, "v1");
 
   // The same time can't be signed twice.
@@ -1109,6 +1148,18 @@ async fn deploys_what_quomodo_sign_signs() {
   let out = laptop.sign(&["web-01/app", "--commit", &v1]).unwrap();
   assert!(out.contains("+v1"), "{out}");
   assert_eq!(host.deployed().await, "v1");
+
+  // A branch as it is on the remote now, not when last fetched.
+  host.git(&["checkout", "-qb", "next"]);
+  host.commit("v3");
+  laptop
+    .sign(&["web-01/app", "--commit", "origin/next"])
+    .unwrap();
+  host.commit("v4");
+  laptop
+    .sign(&["web-01/app", "--commit", "origin/next"])
+    .unwrap();
+  assert_eq!(host.deployed().await, "v4");
 }
 
 #[tokio::test]
@@ -1134,6 +1185,7 @@ async fn quomodo_sign_hides_nothing() {
   link("../../shared", "shared");
   link("..", "loop");
   link("/etc/passwd", "outside");
+  link("../../.git/../shared/main.cf", "through-git");
   host.commit_all();
 
   // A deploy someone else signed is not what to compare with.
@@ -1152,6 +1204,7 @@ async fn quomodo_sign_hides_nothing() {
     "3 bytes, sha256 ",
     "Not deployed: loop: ",
     "Not deployed: outside: ",
+    "Not deployed: through-git: ",
   ] {
     assert!(out.contains(expected), "{expected}\n{out}");
   }
@@ -1170,7 +1223,46 @@ async fn quomodo_sign_hides_nothing() {
     names,
     ["logo.png", "run.sh", "shared/main.cf", "web.container"]
   );
-  assert_eq!(read.skipped_links.len(), 2);
+  assert_eq!(read.skipped_links.len(), 3);
+
+  // Text that takes the place of a binary file is shown in full.
+  host.write("stacks/app/logo.png", "now text\n");
+  host.commit_all();
+  let out = laptop.sign(&["web-01/app"]).unwrap();
+  assert!(out.contains("+now text"), "{out}");
+
+  // Two files of one name, or one with no directory above it. Git writes
+  // no such tree, but takes one.
+  let head = host.git(&["rev-parse", "HEAD"]);
+  let evil =
+    host.git_stdin(&["hash-object", "-w", "--stdin"], "evil\n");
+  let evil: Vec<u8> = (0..evil.len())
+    .step_by(2)
+    .map(|i| u8::from_str_radix(&evil[i..i + 2], 16).unwrap())
+    .collect();
+  for names in [&["a", "a"][..], &["stacks/app/sub/x.container"]] {
+    let tree = names
+      .iter()
+      .flat_map(|name| {
+        [format!("100644 {name}\0").as_bytes(), &evil].concat()
+      })
+      .collect::<Vec<u8>>();
+    let path = host.dir.join("tree");
+    std::fs::write(&path, tree).unwrap();
+    let tree = host.git(&[
+      "hash-object",
+      "-t",
+      "tree",
+      "--literally",
+      "-w",
+      path.to_str().unwrap(),
+    ]);
+    let commit = host.git(&["commit-tree", &tree, "-m", "x"]);
+    host.git(&["reset", "-q", "--soft", &commit]);
+    let e = laptop.sign(&["web-01/app=/"]).unwrap_err();
+    assert!(e.contains("Don't sign it"), "{e}");
+  }
+  host.git(&["reset", "-q", "--soft", &head]);
 
   // Straight after the other key, so the time must move past its tag. One
   // far ahead is not stepped over.

@@ -157,6 +157,7 @@ struct Approved {
   dir: PrivateDir,
   commit: String,
   tag: String,
+  accepted: Accepted,
 }
 
 /// What a signed deploy holds until it ends.
@@ -206,6 +207,7 @@ impl Signed {
       dir,
       commit,
       tag,
+      accepted,
     }) = self.newest(&policy, stack, token).await?
     else {
       // Not an error: nothing is wrong, and an Action or Procedure that
@@ -229,6 +231,7 @@ impl Signed {
         &commit,
       ])
       .await?;
+    self.record(&stack.name, &accepted)?;
     let hash = repo.local(&["rev-parse", "--short", &commit]).await?;
     let message =
       repo.local(&["log", "-1", "--format=%B", &commit]).await?;
@@ -244,7 +247,7 @@ impl Signed {
       repo_root: repo.root,
       commit_hash: Some(hash.trim().to_string()),
       commit_message: Some(message.trim().to_string()),
-      _signed: Some(Guard {
+      signed: Some(Guard {
         _dir: dir,
         _lock: Box::new(lock),
       }),
@@ -283,7 +286,7 @@ impl Signed {
     };
 
     let name = format!("{prefix}{time}");
-    let commit = async {
+    let (commit, accepted) = async {
       let refspec = format!("+refs/tags/{name}:refs/tags/{name}");
       let fetch = |depth: Option<&'static str>| {
         let args = ["fetch", "-q"]
@@ -317,8 +320,9 @@ impl Signed {
       let raw = repo.local(&["cat-file", "tag", &object]).await?;
       let commit =
         tag::check(&raw, &name, policy, stack, Utc::now())?;
-      self.accept(&stack.name, &time, &object).await?;
-      anyhow::Ok(commit)
+      let accepted = Accepted { time, object };
+      self.check_newer(&stack.name, &accepted)?;
+      anyhow::Ok((commit, accepted))
     }
     .await
     .with_context(|| format!("Refused the tag {name}"))?;
@@ -328,50 +332,63 @@ impl Signed {
       dir,
       commit,
       tag: name,
+      accepted,
     }))
   }
 
-  /// Refuse a tag older than one already accepted, and remember this one.
   /// Nothing Core can ask for removes the record.
-  async fn accept(
+  fn record_path(&self, stack: &str) -> PathBuf {
+    self.directory.join(format!("{stack}.json"))
+  }
+
+  /// Refuse a tag older than one this host has deployed.
+  fn check_newer(
     &self,
     stack: &str,
-    time: &str,
-    object: &str,
+    tag: &Accepted,
   ) -> anyhow::Result<()> {
-    static RECORDS: tokio::sync::Mutex<()> =
-      tokio::sync::Mutex::const_new(());
-    let _lock = RECORDS.lock().await;
-    let path = self.directory.join(format!("{stack}.json"));
-    if let Some(last) = read_accepted(&path)? {
-      if time < last.time.as_str() {
-        return Err(anyhow!(
-          "it is older than {}, which this host has already accepted. Sign the commit again to go back to it",
-          last.time
-        ));
-      }
-      if time == last.time {
-        if object == last.object {
-          return Ok(());
-        }
-        return Err(anyhow!(
-          "this host accepted a different tag with the same name"
-        ));
-      }
+    let Some(last) = read_accepted(&self.record_path(stack))? else {
+      return Ok(());
+    };
+    if tag.time < last.time {
+      return Err(anyhow!(
+        "it is older than {}, which this host has already deployed. Sign the commit again to go back to it",
+        last.time
+      ));
     }
-    let accepted = serde_json::to_string(&Accepted {
-      time: time.to_string(),
-      object: object.to_string(),
-    })?;
+    if tag.time == last.time && tag.object != last.object {
+      return Err(anyhow!(
+        "this host deployed a different tag with the same name"
+      ));
+    }
+    Ok(())
+  }
+
+  /// Only for a deploy, which holds the Stack's lock: one that started on
+  /// an older tag can't end after a newer one is recorded.
+  fn record(
+    &self,
+    stack: &str,
+    tag: &Accepted,
+  ) -> anyhow::Result<()> {
+    let path = self.record_path(stack);
+    if read_accepted(&path)?.as_ref() == Some(tag) {
+      return Ok(());
+    }
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, accepted)
-      .and_then(|_| std::fs::rename(&tmp, &path))
-      .with_context(|| format!("Failed to write {path:?}"))
+    let write = || {
+      let file = std::fs::File::create(&tmp)?;
+      serde_json::to_writer(&file, tag)?;
+      // Or losing power could leave an empty file, which stops deploys.
+      file.sync_all()?;
+      std::fs::rename(&tmp, &path)
+    };
+    write().with_context(|| format!("Failed to write {path:?}"))
   }
 }
 
 /// The newest tag accepted for a Stack.
-#[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Serialize, Deserialize)]
 struct Accepted {
   time: String,
   object: String,
@@ -395,9 +412,19 @@ fn read_accepted(path: &Path) -> anyhow::Result<Option<Accepted>> {
   })
 }
 
-/// What `quomodo-sign` takes to sign the first deploy of a Stack.
+/// What `quomodo-sign` takes to sign the first deploy of a Stack, quoted
+/// for a shell. Only the directory can need it.
 fn sign_target(policy: &Policy, stack: &StackPolicy) -> String {
-  format!("{}/{}={}", policy.host, stack.name, stack.run_directory)
+  let target =
+    format!("{}/{}={}", policy.host, stack.name, stack.run_directory);
+  let plain = target
+    .bytes()
+    .all(|b| b.is_ascii_alphanumeric() || b"/=._-".contains(&b));
+  if plain {
+    target
+  } else {
+    format!("'{}'", target.replace('\'', r"'\''"))
+  }
 }
 
 /// The token Core sent, else the agent's own for the account Core names.

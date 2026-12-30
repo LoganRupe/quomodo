@@ -265,17 +265,28 @@ class Tree:
             meta, _, name = line.partition(b"\t")
             mode, _, sha = meta.decode().split(" ")
             path = tuple(os.fsdecode(name).split("/"))
+            # Git itself writes no such tree, and a host could check out
+            # another file than this shows.
+            above = self.entries.get(path[:-1], ("", ""))
+            if path in self.entries or above[0] != "040000":
+                raise Failure(
+                    f"the commit lists {show('/'.join(path))} in a way git "
+                    f"doesn't. Don't sign it, and find out who made it"
+                )
             self.entries[path] = (mode, sha)
             self.children.setdefault(path[:-1], []).append(path[-1])
 
     def resolve(self, path):
         """Where a path leads through symlinks, or None if out of the repo or
-        nowhere."""
+        nowhere. As walk_link in read.rs."""
         todo = list(reversed(path))
         done = ()
         links = 0
         while todo:
             part = todo.pop()
+            # A submodule is an empty directory.
+            if self.entries[done][0] not in ("040000", "160000"):
+                return None
             if part in ("", "."):
                 continue
             if part == "..":
@@ -382,11 +393,13 @@ def print_diff(old, new):
         print(paint(f"=== {show(name)} ({what})"))
         old_lines, old_note = read_text(before)
         new_lines, new_note = read_text(after)
-        if old_lines is None or new_lines is None:
-            print(f"Not shown. Was: {old_note or 'text, or no file'}")
-            print(f"           Is: {new_note or 'text, or no file'}")
-            continue
-        diff = difflib.unified_diff(old_lines, new_lines, lineterm="", n=3)
+        if old_note:
+            print(f"Was {old_note}, not shown")
+        if new_note:
+            print(f"Is {new_note}, not shown")
+        diff = difflib.unified_diff(
+            old_lines or [], new_lines or [], lineterm="", n=3
+        )
         for line in list(diff)[2:]:
             print(paint(line[0] + show(line[1:])))
         print()
@@ -494,6 +507,9 @@ def main():
 
     keys = Keys(args.key)
     fetch(args.remote)
+    if args.commit:
+        # It may name a branch of the remote.
+        git("fetch", "-q", "--no-tags", args.remote)
     commit = args.commit or f"{REFS}/HEAD"
     commit = git(
         "rev-parse", "--verify", "--end-of-options", f"{commit}^{{commit}}"
