@@ -172,15 +172,14 @@ pub struct PulledStack {
 pub async fn read_stack_files(
   pulled: &PulledStack,
 ) -> anyhow::Result<StackDir> {
+  // Those that were checked, not read again.
+  if let Some(signed) = &pulled.signed {
+    return Ok(signed.files.clone());
+  }
   let repo_root = pulled.repo_root.clone();
   let run_directory = pulled.run_directory.clone();
-  let read = if pulled.signed.is_some() {
-    read_signed_dir
-  } else {
-    read_stack_dir
-  };
   tokio::task::spawn_blocking(move || {
-    read(&repo_root, &run_directory)
+    read_stack_dir(&repo_root, &run_directory)
   })
   .await
   .context("Stack directory reader panicked")?

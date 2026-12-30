@@ -2,7 +2,10 @@
 //! commit that a signer in its own policy file signed for it, whatever Core
 //! or the git server says. See docs/signed-deploys.md.
 
-use std::path::{Path, PathBuf};
+use std::{
+  os::unix::fs::PermissionsExt as _,
+  path::{Path, PathBuf},
+};
 
 use anyhow::{Context, anyhow};
 use chrono::Utc;
@@ -17,7 +20,10 @@ use serde::{Deserialize, Serialize};
 use crate::{
   api::PeripheryRequest,
   config::periphery_config,
-  quadlet::{PulledStack, path_name},
+  quadlet::{
+    PulledStack, StackDir, path_name, read_signed_dir,
+    resolve_run_directory, sha256_hex,
+  },
 };
 
 mod git;
@@ -151,10 +157,12 @@ fn check_installed_name(stack: &str) -> anyhow::Result<()> {
 //  DEPLOYS
 // =========
 
-/// The newest signed tag for a Stack, fetched and checked.
+/// The newest signed tag for a Stack, checked, and its commit checked out.
 struct Approved {
   repo: git::Repo,
   dir: PrivateDir,
+  run_directory: PathBuf,
+  files: StackDir,
   commit: String,
   tag: String,
   accepted: Accepted,
@@ -162,6 +170,8 @@ struct Approved {
 
 /// What a signed deploy holds until it ends.
 pub struct Guard {
+  /// Checked against the signature, to install and not read again.
+  pub files: StackDir,
   _dir: PrivateDir,
   _lock: Box<dyn Send + Sync>,
 }
@@ -219,6 +229,8 @@ impl Signed {
     let Some(Approved {
       repo,
       dir,
+      run_directory,
+      files,
       commit,
       tag,
       accepted,
@@ -244,16 +256,6 @@ impl Signed {
         read.unwrap_or("the latest files")
       ));
     }
-    repo
-      .local(&[
-        "checkout",
-        "-q",
-        "--detach",
-        "--force",
-        "--no-recurse-submodules",
-        &commit,
-      ])
-      .await?;
     self.record(&stack.name, &accepted)?;
     let hash = repo.local(&["rev-parse", "--short", &commit]).await?;
     let message =
@@ -263,22 +265,20 @@ impl Signed {
       format!("{tag} is signed for commit {commit}"),
     ));
     Ok(Some(PulledStack {
-      run_directory: crate::quadlet::resolve_run_directory(
-        &repo.root,
-        &stack.run_directory,
-      )?,
+      run_directory,
       repo_root: repo.root,
       commit_hash: Some(hash.trim().to_string()),
       commit_message: Some(message.trim().to_string()),
       signed: Some(Guard {
+        files,
         _dir: dir,
         _lock: Box::new(lock),
       }),
     }))
   }
 
-  /// Fetch and check the newest tag for the Stack, `None` if there is no
-  /// tag at all. Only the newest counts: falling back to an older one
+  /// Fetch and check the newest tag for the Stack, and the files of its
+  /// commit. `None` if there is no tag at all. Only the newest counts: falling back to an older one
   /// would hide that something is wrong with it.
   async fn newest(
     &self,
@@ -309,7 +309,7 @@ impl Signed {
     };
 
     let name = format!("{prefix}{time}");
-    let (commit, accepted) = async {
+    let (commit, accepted, run_directory, files) = async {
       let refspec = format!("+refs/tags/{name}:refs/tags/{name}");
       let fetch = |depth: Option<&'static str>| {
         let args = ["fetch", "-q"]
@@ -341,11 +341,25 @@ impl Signed {
         return Err(anyhow!("it is not signed"));
       }
       let raw = repo.local(&["cat-file", "tag", &object]).await?;
-      let commit =
+      let tag::Approval { commit, files } =
         tag::check(&raw, &name, policy, stack, Utc::now())?;
       let accepted = Accepted { time, object };
       self.check_newer(&stack.name, &accepted)?;
-      anyhow::Ok((commit, accepted))
+      repo
+        .local(&[
+          "checkout",
+          "-q",
+          "--detach",
+          "--force",
+          "--no-recurse-submodules",
+          &commit,
+        ])
+        .await?;
+      let run_directory =
+        resolve_run_directory(&repo.root, &stack.run_directory)?;
+      let files =
+        read_shown(&repo.root, &run_directory, files).await?;
+      anyhow::Ok((commit, accepted, run_directory, files))
     }
     .await
     .with_context(|| format!("Refused the tag {name}"))?;
@@ -353,6 +367,8 @@ impl Signed {
     Ok(Some(Approved {
       repo,
       dir,
+      run_directory,
+      files,
       commit,
       tag: name,
       accepted,
@@ -408,6 +424,58 @@ impl Signed {
     };
     write().with_context(|| format!("Failed to write {path:?}"))
   }
+}
+
+/// Read the files to install, and refuse them unless `quomodo-sign` read
+/// the same ones: its reader and this one are not the same code, and a
+/// commit could be made to tell them apart.
+async fn read_shown(
+  repo_root: &Path,
+  run_directory: &Path,
+  shown: String,
+) -> anyhow::Result<StackDir> {
+  let repo_root = repo_root.to_path_buf();
+  let run_directory = run_directory.to_path_buf();
+  tokio::task::spawn_blocking(move || {
+    let files = read_signed_dir(&repo_root, &run_directory)?;
+    if let Some(e) = files.errors.first() {
+      return Err(anyhow!("{}: {}", e.path, e.contents));
+    }
+    if digest(&run_directory, &files)? != shown {
+      return Err(anyhow!(
+        "this host reads other files from its commit than the signer was shown. Sign again with the quomodo-sign of this agent's release. If that is refused too, don't trust the commit"
+      ));
+    }
+    Ok(files)
+  })
+  .await
+  .context("Stack directory reader panicked")?
+}
+
+/// Over each file's contents, executable bit and path, sorted by path. As
+/// digest in scripts/quomodo-sign.
+fn digest(
+  run_directory: &Path,
+  files: &StackDir,
+) -> anyhow::Result<String> {
+  let texts = files
+    .files
+    .iter()
+    .map(|file| (&file.path, sha256_hex(&file.contents)));
+  let blobs = files
+    .blobs
+    .iter()
+    .map(|blob| (&blob.path, blob.sha256.clone()));
+  let mut all = texts.chain(blobs).collect::<Vec<_>>();
+  all.sort();
+  let mut whole = String::new();
+  for (path, contents) in all {
+    let mode =
+      run_directory.join(path).metadata()?.permissions().mode();
+    let executable = if mode & 0o100 != 0 { 'x' } else { '-' };
+    whole.push_str(&format!("{contents} {executable} {path}\0"));
+  }
+  Ok(sha256_hex(&whole))
 }
 
 /// The newest tag accepted for a Stack.

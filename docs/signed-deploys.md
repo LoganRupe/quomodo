@@ -95,7 +95,8 @@ Core and the agent both need a release that has this, and the host needs `git`
    ```
 
    It is one Python file with no dependencies. It needs git, Python 3.9 and
-   OpenSSH 8.2, and finds Homebrew's `openssh` on macOS by itself.
+   OpenSSH 8.2, and finds Homebrew's `openssh` on macOS by itself. Update it
+   when you update the agents.
 
 5. Sign each Stack once, with its run directory:
 
@@ -133,8 +134,9 @@ What it shows is what you approve, so read it. A binary file, or one over
   a newer one it can't check.
 
 A signature is a git tag, `quomodo/<host>/<stack>/<UTC time>`. Its message
-names the run directory. You can delete old ones. Keep the newest of each
-Stack: without it, the host has nothing to deploy.
+names the run directory, and holds a SHA-256 over the path, contents and
+executable bit of every file the host is to install. You can delete old ones.
+Keep the newest of each Stack: without it, the host has nothing to deploy.
 
 Your clone remembers the last signed deploy of each Stack it has seen. If its
 tag is gone from the remote, `quomodo-sign` says so, and still compares with
@@ -160,14 +162,15 @@ and only that one. It refuses the deploy if:
 - it is older than one the host deployed before, or dated over an hour ahead
 - its run directory, or the Stack's repo, run directory or
   `skip_secret_interp` on Core, is not what the policy says
+- the files it reads from the signed commit are not exactly those
+  `quomodo-sign` read
 
-Then it clones the signed commit from the repo in the policy into a new
-directory only it can enter, and deploys from there. No hook, filter,
-submodule or leftover file from an earlier clone takes part, and
-`.gitattributes` changes nothing, so a Git LFS file is installed as its
-pointer. A symlink is followed only along paths in the commit. A file name
-that is not valid UTF-8 stops the deploy, and so does a git command that takes over
-10 minutes.
+It clones the signed commit from the repo in the policy into a new directory
+only it can enter, and deploys from there. No hook, filter, submodule or
+leftover file from an earlier clone takes part, and `.gitattributes` changes
+nothing, so a Git LFS file is installed as its pointer. A symlink is followed
+only along paths in the commit. A file name that is not valid UTF-8 stops the
+deploy, and so does a git command that takes over 10 minutes.
 
 It refuses what Core could use to get round this:
 
@@ -225,6 +228,7 @@ way to log in that doesn't depend on either.
 | `not in this host's signers` | Someone else signed the newest tag, or your new key isn't in the policy. Find out which. To delete the tag: `git push origin :refs/tags/<tag>`. |
 | `it is older than ..., which this host has already deployed` | The newest tag was deleted, or the git server is hiding it. Sign again. |
 | `it is dated ..., and this host's clock says ...` | Fix the clock that is wrong, and sign again. If yours was over an hour ahead, `quomodo-sign` gives the command that deletes the tag first. |
+| `this host reads other files from its commit than the signer was shown` | `quomodo-sign` and the agent are of different releases, or someone made a commit that the two read differently. Update both, and sign the Stack again by name. If it is refused again, find out who made the commit. |
 | `... and Core read ... Deploy again` | A signature came in while Core was preparing the deploy. If it says so each time, Core is older than the agent: update it. |
 | `must be owned by uid 0` or `must not be writable` | `chown root:root` and `chmod go-w` the path it names. |
 | `... is damaged` | The host lost its record of the newest tag. Check on your own machine that the newest tag is yours, then delete the file it names. |

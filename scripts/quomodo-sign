@@ -37,6 +37,7 @@ TIME_FORMAT = "%Y%m%dT%H%M%SZ"
 # As bin/periphery/src/signed/tag.rs: a host takes no tag dated further ahead.
 MAX_AHEAD = datetime.timedelta(hours=1)
 RUN_DIRECTORY = "Quomodo-Run-Directory: "
+FILES = "Quomodo-Files: "
 BEGIN = "-----BEGIN SSH SIGNATURE-----"
 NAME = re.compile(r"(?![.-])(?!.*\.\.)(?!.*(\.|\.lock)$)[A-Za-z0-9._-]+")
 # As lib/quadlet/src/read.rs: larger files are installed but not shown.
@@ -324,7 +325,7 @@ class Tree:
         for line in listing.split(b"\0")[:-1]:
             meta, _, name = line.partition(b"\t")
             mode, _, sha = meta.decode().split(" ")
-            path = tuple(os.fsdecode(name).split("/"))
+            path = tuple(name.decode(errors="surrogateescape").split("/"))
             # Git itself writes no such tree, and a host could check out
             # another file than this shows.
             above = self.entries.get(path[:-1], ("", ""))
@@ -367,7 +368,8 @@ class Tree:
                 done += (part,)
                 continue
             links += 1
-            target = os.fsdecode(git("cat-file", "blob", sha))
+            target = git("cat-file", "blob", sha)
+            target = target.decode(errors="surrogateescape")
             # A checkout ends the target there, and this would not.
             if "\0" in target:
                 raise Failure(
@@ -418,6 +420,17 @@ class Tree:
                 else:
                     files[child_name] = (mode, sha)
         return files, sorted(skipped)
+
+
+def digest(files):
+    """What the host compares with the files it reads, so it installs none
+    that this didn't show. As digest in bin/periphery/src/signed/mod.rs."""
+    whole = hashlib.sha256()
+    for name, (mode, sha) in sorted(files.items()):
+        contents = hashlib.sha256(git("cat-file", "blob", sha)).hexdigest()
+        executable = "x" if mode == "100755" else "-"
+        whole.update(f"{contents} {executable} {name}\0".encode())
+    return whole.hexdigest()
 
 
 def show(text):
@@ -539,6 +552,7 @@ def sign(keys, remote, target, commit, files):
     payload = (
         f"object {commit}\ntype commit\ntag {name}\ntagger {tagger}\n\n"
         f"Deploy {stack} on {host}\n\n{RUN_DIRECTORY}{target.directory}\n"
+        f"{FILES}{digest(files)}\n"
     ).encode()
     tag = payload + keys.sign(payload)
     sha = git("hash-object", "-t", "tag", "-w", "--stdin", stdin=tag)

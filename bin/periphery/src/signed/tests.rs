@@ -1,6 +1,6 @@
 use std::{
   io::{Read as _, Write as _},
-  os::unix::fs::{MetadataExt as _, PermissionsExt as _},
+  os::unix::fs::MetadataExt as _,
   process::{Command, Stdio},
   sync::Arc,
 };
@@ -719,8 +719,25 @@ impl Host {
     directory: &str,
     key: Option<&TestKey>,
   ) {
+    let unit = self
+      .git(&["show", &format!("{commit}:stacks/app/web.container")]);
+    let files = shown(&[("web.container", '-', &unit)]);
+    let message = format!(
+      "Quomodo-Run-Directory: {directory}\nQuomodo-Files: {files}\n"
+    );
+    self.tag_message(name, signed_as, commit, &message, key);
+  }
+
+  fn tag_message(
+    &self,
+    name: &str,
+    signed_as: &str,
+    commit: &str,
+    message: &str,
+    key: Option<&TestKey>,
+  ) {
     let mut tag = format!(
-      "object {commit}\ntype commit\ntag {signed_as}\ntagger t <t@example.com> 1700000000 +0000\n\nDeploy app\n\nQuomodo-Run-Directory: {directory}\n"
+      "object {commit}\ntype commit\ntag {signed_as}\ntagger t <t@example.com> 1700000000 +0000\n\nDeploy app\n\n{message}"
     );
     if let Some(key) = key {
       tag.push_str(&key.sign(tag.as_bytes(), TOUCH));
@@ -736,6 +753,21 @@ impl Host {
   fn sign(&self, time: &str, commit: &str) {
     let name = format!("quomodo/web-01/app/{time}");
     self.tag(&name, &name, commit, "stacks/app", Some(&self.key));
+  }
+
+  /// Sign `commit`, having been shown `files`.
+  fn sign_shown(
+    &self,
+    time: &str,
+    commit: &str,
+    files: &[(&str, char, &str)],
+  ) {
+    let name = format!("quomodo/web-01/app/{time}");
+    let message = format!(
+      "Quomodo-Run-Directory: stacks/app\nQuomodo-Files: {}\n",
+      shown(files)
+    );
+    self.tag_message(&name, &name, commit, &message, Some(&self.key));
   }
 
   fn stack(&self) -> Stack {
@@ -797,6 +829,18 @@ impl Drop for Host {
   fn drop(&mut self) {
     let _ = std::fs::remove_dir_all(&self.dir);
   }
+}
+
+/// The digest of files as (path, `x` if executable or `-`, contents), in
+/// the order of their paths.
+fn shown(files: &[(&str, char, &str)]) -> String {
+  let lines = files
+    .iter()
+    .map(|(path, executable, contents)| {
+      format!("{} {executable} {path}\0", sha256_hex(contents))
+    })
+    .collect::<String>();
+  sha256_hex(&lines)
 }
 
 /// Serve the files under `root` until the test ends.
@@ -1001,7 +1045,15 @@ async fn checks_out_the_signed_bytes() {
   host.git(&["add", ".gitattributes"]);
   host.git(&["commit", "-qm", "attributes"]);
   let commit = host.git(&["rev-parse", "HEAD"]);
-  host.sign("20260101T000000Z", &commit);
+  host.sign_shown(
+    "20260101T000000Z",
+    &commit,
+    &[
+      ("big.lfs", '-', "pointer\n"),
+      ("shared/main.cf", '-', "shared\n"),
+      ("web.container", '-', "a\n$Id$\n"),
+    ],
+  );
 
   let (pulled, logs) = host.deploy().await.unwrap().unwrap();
   assert!(logs[0].stdout.contains(&commit), "{}", logs[0].stdout);
@@ -1024,6 +1076,57 @@ async fn checks_out_the_signed_bytes() {
   assert!(!dir.join(".git/hooks").exists());
   drop(pulled);
   assert!(!dir.exists());
+}
+
+#[tokio::test]
+async fn refuses_files_the_signer_was_not_shown() {
+  let host = Host::new("shown");
+  let v1 = host.git(&["rev-parse", "HEAD"]);
+  host.sign("20260101T000000Z", &v1);
+  assert_eq!(host.deployed().await, "v1");
+  host.write("stacks/app/run.sh", "echo\n");
+  chmod(&host.dir.join("repo/stacks/app/run.sh"), 0o755);
+  let v2 = host.commit("v2");
+
+  let time = "20260102T000000Z";
+  let unit = ("web.container", '-', "v2");
+  let script = ("run.sh", 'x', "echo\n");
+  for files in [
+    &[unit][..],
+    &[script],
+    &[("also", '-', ""), script, unit],
+    &[("run.sh", 'x', "echo"), unit],
+    &[("run.sh", '-', "echo\n"), unit],
+    &[("ran.sh", 'x', "echo\n"), unit],
+  ] {
+    host.sign_shown(time, &v2, files);
+    let e = host.refused().await;
+    assert!(e.contains("than the signer was shown"), "{files:?} {e}");
+  }
+
+  // Core asking hears so too, before it shows the commit as signed.
+  let policy = host.signed.policy().unwrap();
+  let stack = policy.stack(&host.stack(), None).unwrap();
+  let asked = host.signed.newest(&policy, stack, None).await;
+  assert!(error(asked).contains("than the signer was shown"));
+
+  let name = format!("quomodo/web-01/app/{time}");
+  let files = shown(&[script, unit]);
+  let directory = "Quomodo-Run-Directory: stacks/app\n";
+  for message in [
+    directory.to_string(),
+    format!("{directory}Quomodo-Files: {files}\nQuomodo-Files: x\n"),
+  ] {
+    host.tag_message(&name, &name, &v2, &message, Some(&host.key));
+    let e = host.refused().await;
+    assert!(e.contains("one 'Quomodo-Files' line"), "{e}");
+  }
+
+  // None of them moved the record.
+  host.git(&["tag", "-d", &name]);
+  assert_eq!(host.deployed().await, "v1");
+  host.sign_shown(time, &v2, &[script, unit]);
+  assert_eq!(host.deployed().await, "v2");
 }
 
 #[tokio::test]

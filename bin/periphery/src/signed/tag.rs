@@ -12,7 +12,8 @@ use super::{
 };
 
 const TIME_FORMAT: &str = "%Y%m%dT%H%M%SZ";
-const RUN_DIRECTORY: &str = "Quomodo-Run-Directory: ";
+const RUN_DIRECTORY: &str = "Quomodo-Run-Directory";
+const FILES: &str = "Quomodo-Files";
 
 /// How far ahead of this host's clock a tag may be dated. A tag from a
 /// clock set years ahead would otherwise block every later one.
@@ -44,15 +45,22 @@ fn parse_time(time: &str) -> Option<DateTime<Utc>> {
   (parsed.format(TIME_FORMAT).to_string() == time).then_some(parsed)
 }
 
+/// What a signed tag approves.
+pub struct Approval {
+  pub commit: String,
+  /// `digest` of the files the signer was shown.
+  pub files: String,
+}
+
 /// Check a tag object as `git cat-file tag` prints it, found under
-/// `name`. Returns the commit it approves.
+/// `name`.
 pub fn check(
   raw: &str,
   name: &str,
   policy: &Policy,
   stack: &StackPolicy,
   now: DateTime<Utc>,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<Approval> {
   // Like git: the signature starts at the last such line.
   let start = raw
     .rfind(&format!("\n{}\n", signature::BEGIN))
@@ -104,21 +112,26 @@ pub fn check(
     ));
   }
 
-  let mut directories = message
-    .lines()
-    .filter_map(|line| line.strip_prefix(RUN_DIRECTORY));
-  let (Some(directory), None) =
-    (directories.next(), directories.next())
-  else {
-    return Err(anyhow!(
-      "it must name one run directory. Sign with quomodo-sign"
-    ));
+  let one_line = |key: &str| {
+    let mut lines = message
+      .lines()
+      .filter_map(|line| line.strip_prefix(key)?.strip_prefix(": "));
+    match (lines.next(), lines.next()) {
+      (Some(value), None) => Ok(value),
+      _ => Err(anyhow!(
+        "it must have one '{key}' line. Sign with the quomodo-sign of this agent's release"
+      )),
+    }
   };
+  let directory = one_line(RUN_DIRECTORY)?;
   if normal_directory(directory)? != stack.run_directory {
     return Err(anyhow!(
       "it was signed for run directory '{directory}', this host's policy says '{}'",
       stack.run_directory
     ));
   }
-  Ok(commit.to_string())
+  Ok(Approval {
+    commit: commit.to_string(),
+    files: one_line(FILES)?.to_string(),
+  })
 }

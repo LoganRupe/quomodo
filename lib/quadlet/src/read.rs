@@ -33,7 +33,7 @@ pub struct Blob {
   pub sha256: String,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct StackDir {
   /// UTF-8 files up to `MAX_TEXT_BYTES`, sorted by path.
   pub files: Vec<FileContents>,
