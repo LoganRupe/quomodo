@@ -1351,6 +1351,20 @@ expect "'secrets_collection' is not set" $SG update-stack '{"links": ["https://e
 sign --commit "$V1" "web-01/$SG_STACK" >/dev/null || fail "quomodo-sign failed for v1 once more"
 runs v1 "after a signed commit with a missing secret"
 
+# A signed commit Core never saw as the latest, with more than mongo holds:
+# Core stores an image name in the file and in the unit it reads from it.
+for i in 1 2 3 4 5; do
+  python3 -c "print('[Container]\nImage=' + 'x' * 900000)" > "$WORK/git/work/signed/big$i.container"
+done
+publish "signed with huge units"; BIG=$($GIT rev-parse HEAD)
+rm "$WORK"/git/work/signed/big?.container; publish "signed without them"
+sign --commit "$BIG" "web-01/$SG_STACK" >/dev/null || fail "quomodo-sign failed for the commit with huge units"
+expect "too large to store" $SG try DeployStack "{\"stack\": \"$SG_STACK\"}"
+hexec test ! -e $SG_DIR/big1.container || fail "files Core can't store were installed"
+sign --commit "$V1" "web-01/$SG_STACK" >/dev/null || fail "quomodo-sign failed for v1 after the huge units"
+runs v1 "after a signed commit that is too large to store"
+echo "refused: a signed commit too large to store, before it changes the host"
+
 # The same by a ResourceSync, which compares files by itself. No webhook or
 # refresh tells Core of the signature first.
 expect "nothing to deploy" $SG sync-signed
@@ -1391,6 +1405,29 @@ aexec systemctl --user restart quomodo-agent; sleep 2
 set_signed "$RL" True
 expect "Stack 'e2e-rootless-signed' is not in this host's signed deploys policy" $RS try DeployStack '{"stack": "e2e-rootless-signed"}'
 echo "rootless: a policy alice owns is refused, root's is read"
+
+# Turned off and on again, with a podman too slow for Core's next poll to end.
+# What Core does meanwhile goes by what the agent says now, not by that poll.
+hexec sed -i '/^signed_deploys/d' /etc/quomodo/config.toml
+hexec systemctl restart quomodo-agent
+set_signed "$API" False
+$SG DeployStack; $BF DeployStack
+runs v2 "with signed deploys off"
+sign --commit "$V1" "web-01/$SG_STACK" >/dev/null || fail "quomodo-sign failed for v1 while signing was off"
+hexec sh -c 'printf "%s\n" "#!/bin/sh" "[ \"\$1\" != ps ] || sleep 12" "exec /usr/bin/podman \"\$@\"" > /usr/local/bin/podman
+chmod 755 /usr/local/bin/podman
+echo "signed_deploys = \"/etc/quomodo/signed-deploys.toml\"" >> /etc/quomodo/config.toml'
+RESTART_AT=$(hexec date +%s)
+hexec systemctl restart quomodo-agent
+for i in $(seq 1 60); do relogged && break; sleep 0.5; done
+relogged || fail "the agent did not reconnect with signed deploys on again"
+[ "$($API signed-deploys)" = False ] || fail "Core polled the agent before this could test anything"
+$SG push-hook "$(newest_tag)"
+expect "is not deployed" $BF sync-signed
+runs v1 "after a signature pushed right after signing was turned on"
+hexec rm /usr/local/bin/podman
+set_signed "$API" True
+echo "turned on again: a pushed signature and a ResourceSync count at once"
 
 signed_unit v3; sed -i '/^Secret=/d' "$WORK/git/work/moved/late.container"
 publish "signed v3"

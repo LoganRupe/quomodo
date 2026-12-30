@@ -480,7 +480,7 @@ async fn check_signature(
   {
     return Ok(false);
   }
-  let refreshed = refresh_stack_cache(&stack, None).await;
+  let refreshed = refresh_stack_cache(&stack).await;
   // Not its config: what the sync changes there decides a deploy too.
   if let Some(known) = known {
     known.info = crate::resource::get::<Stack>(&stack.id).await?.info;

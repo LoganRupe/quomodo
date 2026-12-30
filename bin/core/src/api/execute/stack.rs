@@ -32,9 +32,7 @@ use crate::{
     execute::execute_stack_units,
     remote::RemoteStackContents,
     setup_stack_execution,
-    signed::{
-      SignedStack, ask_signed_deploys, files_hash, waiting_log,
-    },
+    signed::{SignedStack, files_hash, waiting_log},
     unchanged,
   },
   state::{action_states, db_client, stack_status_cache},
@@ -156,17 +154,15 @@ impl Resolve<ExecuteArgs> for DeployStack {
       || format!("Failed to get registry token in call to db. Stopping run. | {} | {}", stack.config.registry_provider, stack.config.registry_account),
     )?;
 
-    // It may have restarted with another setting since the last poll.
-    let asked = ask_signed_deploys(&stack).await;
     // Read the latest files from Core's clone so the secret
     // references can be resolved before the agent deploys.
     let Refreshed {
       latest,
       signed,
+      takes_only_signed,
       stack: read_stack,
       repo: read_repo,
-      ..
-    } = refresh_stack_cache(&stack, asked)
+    } = refresh_stack_cache(&stack)
       .await
       .context("Failed to refresh stack files before deploy")?;
     // An update that found the Stack idle can still land after the guard
@@ -209,7 +205,7 @@ impl Resolve<ExecuteArgs> for DeployStack {
       }) => Some((sign, commit, contents)),
       None => None,
     };
-    if signed.is_none() && asked != Some(false) {
+    if signed.is_none() && takes_only_signed != Some(false) {
       return Err(
         anyhow!(
           "The Server's agent did not say whether it only takes signed deploys. Deploy again"
@@ -321,7 +317,7 @@ impl Resolve<ExecuteArgs> for DeployStack {
         };
         // See what waits now. If the agent refused, another signature may
         // have come in.
-        if let Err(e) = refresh_stack_cache(&stack, None).await {
+        if let Err(e) = refresh_stack_cache(&stack).await {
           warn!(
             "Failed to refresh Stack {} after a signed deploy | {e:#}",
             stack.name
@@ -589,8 +585,7 @@ pub async fn decide_if_changed(
     takes_only_signed,
     stack: read_stack,
     ..
-  } = refresh_stack_cache(&stack, ask_signed_deploys(&stack).await)
-    .await?;
+  } = refresh_stack_cache(&stack).await?;
   // With the config the files were read by, and what it stored.
   let stack = Stack {
     config: read_stack.config,

@@ -214,7 +214,7 @@ impl super::KomodoResource for Stack {
     created: &Resource<Self::Config, Self::Info>,
     update: &mut Update,
   ) -> anyhow::Result<()> {
-    let signed = match refresh_stack_cache(created, None).await {
+    let signed = match refresh_stack_cache(created).await {
       Ok(Refreshed { signed, .. }) => signed,
       Err(e) => {
         update.push_error_log(

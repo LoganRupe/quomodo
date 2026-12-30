@@ -14,7 +14,7 @@ use periphery_client::api::{
 use crate::{
   helpers::{periphery_client, stack_git_token},
   resource,
-  state::server_status_cache,
+  state::periphery_connections,
 };
 
 use super::{
@@ -32,37 +32,29 @@ pub struct SignedStack {
   pub contents: Option<RemoteStackContents>,
 }
 
-/// `None` if the Server's agent can't be reached to say.
+/// `None` if the Server's agent can't be reached to say. It is asked once per
+/// connection, since another setting takes a restart of the agent.
 pub async fn signed_deploys(stack: &Stack) -> Option<bool> {
-  let cached = server_status_cache()
-    .get(&stack.config.server_id)
-    .await
-    .and_then(|status| {
-      Some(status.periphery_info.as_ref()?.signed_deploys)
-    });
-  if cached.is_some() {
-    return cached;
-  }
-  ask_signed_deploys(stack).await
-}
-
-/// Not what the cache has: Core just started, or the agent restarted with
-/// another setting.
-pub async fn ask_signed_deploys(stack: &Stack) -> Option<bool> {
   let server = resource::get::<Server>(&stack.config.server_id)
     .await
     .ok()?;
-  let status = periphery_client(&server)
-    .await
-    .ok()?
-    .request(PollStatus {
-      include_stats: false,
-      include_containers: false,
-      services: Vec::new(),
+  let periphery = periphery_client(&server).await.ok()?;
+  let connection = periphery_connections().get(&server.id).await?;
+  connection
+    .signed_deploys
+    .get_or_try_init(|| async {
+      periphery
+        .request(PollStatus {
+          include_stats: false,
+          include_containers: false,
+          services: Vec::new(),
+        })
+        .await
+        .map(|status| status.periphery_info.signed_deploys)
     })
     .await
-    .ok()?;
-  Some(status.periphery_info.signed_deploys)
+    .ok()
+    .copied()
 }
 
 /// What the Server's agent last said, if it can't be reached now.

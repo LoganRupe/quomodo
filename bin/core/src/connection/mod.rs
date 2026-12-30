@@ -18,7 +18,7 @@ use mogh_error::serror_into_anyhow_error;
 use periphery_client::transport::{
   EncodedTransportMessage, ResponseMessage, TransportMessage,
 };
-use tokio::sync::RwLock;
+use tokio::sync::{OnceCell, RwLock};
 use tokio_util::sync::CancellationToken;
 use transport::{
   auth::{
@@ -213,6 +213,10 @@ pub struct PeripheryConnection {
   pub cancel: CancellationToken,
   /// Whether Periphery is currently connected.
   pub connected: AtomicBool,
+  /// Whether the agent only takes signed deploys, once it was asked. Never
+  /// carried over to a new connection: the agent may have restarted with
+  /// another setting.
+  pub signed_deploys: OnceCell<bool>,
   // These fields must be maintained if new connection replaces old
   // at the same server id.
   /// Stores latest connection error
@@ -235,6 +239,7 @@ impl PeripheryConnection {
         args: args.into(),
         cancel: CancellationToken::new(),
         connected: AtomicBool::new(false),
+        signed_deploys: OnceCell::new(),
         error: Default::default(),
         responses: Default::default(),
       }
@@ -259,6 +264,7 @@ impl PeripheryConnection {
         args: args.into(),
         cancel: CancellationToken::new(),
         connected: AtomicBool::new(false),
+        signed_deploys: OnceCell::new(),
         error: self.error.clone(),
         responses: self.responses.clone(),
       }
@@ -461,4 +467,21 @@ fn spawn_update_attempted_public_key(
       );
     };
   });
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn a_new_connection_asks_the_agent_again() {
+    let args = PeripheryConnectionArgs {
+      id: "server",
+      periphery_public_key: None,
+    };
+    let (connection, _) = PeripheryConnection::new(args);
+    connection.signed_deploys.set(false).unwrap();
+    let (connection, _) = connection.with_new_args(args);
+    assert_eq!(connection.signed_deploys.get(), None);
+  }
 }

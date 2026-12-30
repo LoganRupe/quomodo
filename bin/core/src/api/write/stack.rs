@@ -24,8 +24,8 @@ use crate::{
       get_repo_stack_contents_at,
     },
     signed::{
-      SignedStack, Waiting, ask_signed_deploys, check_waiting,
-      get_signed_stack, signed_deploys,
+      SignedStack, Waiting, check_waiting, get_signed_stack,
+      signed_deploys,
     },
     unchanged,
   },
@@ -146,7 +146,7 @@ impl Resolve<WriteArgs> for RefreshStackCache {
     )
     .await?;
 
-    refresh_stack_cache(&stack, None).await?;
+    refresh_stack_cache(&stack).await?;
 
     Ok(NoData {})
   }
@@ -176,11 +176,9 @@ pub struct Refreshed {
 }
 
 /// Pull the stack repo into Core's cache, read the stack directory,
-/// and store the latest files / units / commit on the Stack. `asked` is what
-/// `ask_signed_deploys` just said, if it was asked.
+/// and store the latest files / units / commit on the Stack.
 pub async fn refresh_stack_cache(
   stack: &Stack,
-  asked: Option<bool>,
 ) -> anyhow::Result<Refreshed> {
   let lock = refresh_locks().get_or_insert_default(&stack.id).await;
   let _lock = lock.lock().await;
@@ -200,7 +198,7 @@ pub async fn refresh_stack_cache(
     return Ok(Refreshed {
       latest: Default::default(),
       signed: None,
-      takes_only_signed: asked,
+      takes_only_signed: signed_deploys(&stack).await,
       stack,
       repo,
     });
@@ -209,17 +207,7 @@ pub async fn refresh_stack_cache(
   let mut contents =
     get_repo_stack_contents(&stack, repo.as_ref()).await?;
 
-  let waits = stack.info.awaiting_signature.is_some()
-    || stack.info.signed_hash.is_some();
-  let takes_only_signed = match asked {
-    Some(_) => asked,
-    None => match signed_deploys(&stack).await {
-      // Not by an answer from before the agent restarted: that would drop
-      // what the Stack waits for.
-      Some(false) if waits => ask_signed_deploys(&stack).await,
-      cached => cached,
-    },
-  };
+  let takes_only_signed = signed_deploys(&stack).await;
   let (waiting, signed) = match takes_only_signed {
     // Keep what is stored until the agent says.
     None => (None, None),
@@ -245,6 +233,11 @@ pub async fn refresh_stack_cache(
           get_repo_stack_contents_at(&stack, &contents.clone, &commit)
             .await?;
         let signed = get_signed_stack(&stack, &contents).await?;
+        // A deploy stores these, and they need not have been the latest.
+        if let Some(contents) = &signed.contents {
+          refreshed_info(contents, None)
+            .context("Can't deploy the signed commit")?;
+        }
         // A deploy may have ended since the Stack was read above.
         let stack = resource::get::<Stack>(&stack.id).await?;
         let waiting = check_waiting(
