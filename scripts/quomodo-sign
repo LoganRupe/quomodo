@@ -173,6 +173,8 @@ class Target:
         self.tag = None
         self.commit = None
         self.directory = None
+        # Its digest of the files, as a list: there may be none.
+        self.digests = []
         # Whether the remote no longer has the last one.
         self.gone = False
         # Newer than the last one, and not signed by a known key.
@@ -238,7 +240,8 @@ def list_tags(where, name):
         f"{REFS}/{where}/",
     )
     tags = {}
-    for line in refs.decode(errors="replace").splitlines():
+    # Not splitlines: a tag's name can hold other line separators.
+    for line in refs.decode(errors="replace").split("\n")[:-1]:
         kind, sha, tag = line.split(" ", 2)
         tags[tag, sha] = kind
     return tags
@@ -263,7 +266,7 @@ def read_targets(keys):
         signed = read_tag(keys, tag, sha) if kind == "tag" else None
         if signed:
             target.tag = tag
-            target.commit, target.directory = signed
+            target.commit, target.directory, target.digests = signed
             target.gone = (tag, sha) not in remote
             if not target.lost:
                 remember(target.name, sha)
@@ -280,7 +283,8 @@ def remember(name, sha):
 
 
 def read_tag(keys, tag, sha):
-    """The commit and run directory a tag signs, if a known key did."""
+    """The commit, run directory and digests a tag signs, if a known key
+    did."""
     raw = git("cat-file", "tag", sha)
     start = raw.rfind(f"\n{BEGIN}\n".encode())
     if start < 0:
@@ -290,15 +294,19 @@ def read_tag(keys, tag, sha):
         return None
     head, _, message = payload.decode(errors="replace").partition("\n\n")
     head = head.split("\n")
-    directories = [
-        line[len(RUN_DIRECTORY) :]
-        for line in message.split("\n")
-        if line.startswith(RUN_DIRECTORY)
-    ]
+    directories, digests = (
+        [
+            line[len(key) :]
+            for line in message.split("\n")
+            if line.startswith(key)
+        ]
+        for key in (RUN_DIRECTORY, FILES)
+    )
     # A tag for something else, pushed under this name.
     if head[1:3] != ["type commit", f"tag {tag}"] or len(directories) != 1:
         return None
-    return head[0].split(" ")[1], normal_directory(directories[0])
+    commit = head[0].split(" ")[1]
+    return commit, normal_directory(directories[0]), digests
 
 
 def normal_directory(path):
@@ -431,6 +439,24 @@ def digest(files):
         executable = "x" if mode == "100755" else "-"
         whole.update(f"{contents} {executable} {name}\0".encode())
     return whole.hexdigest()
+
+
+def last_signed(target):
+    """The files of the last signed deploy, to compare with. None of them if
+    this reads others than were signed: the signer was not shown these."""
+    if not target.commit:
+        return {}
+    try:
+        files, _ = Tree(target.commit).stack_files(target.directory)
+    except Failure:
+        files = None
+    if files is None or target.digests != [digest(files)]:
+        print(
+            f"{target.name}: other files were signed last than this reads "
+            f"from that commit, so it shows every file"
+        )
+        return {}
+    return files
 
 
 def show(text):
@@ -570,9 +596,7 @@ def parse_target(text, targets):
     if len(parts) != 2 or not all(NAME.fullmatch(part) for part in parts):
         raise Failure(f"'{text}' is not HOST/STACK or HOST/STACK=DIRECTORY")
     target = targets.get(name) or Target(name)
-    target.old = {}
-    if target.commit:
-        target.old, _ = Tree(target.commit).stack_files(target.directory)
+    target.old = last_signed(target)
     if equals:
         directory = normal_directory(directory)
         if target.directory not in (None, directory):

@@ -671,6 +671,10 @@ impl Host {
   }
 
   fn git_stdin(&self, args: &[&str], stdin: &str) -> String {
+    self.git_untrimmed(args, stdin).trim().to_string()
+  }
+
+  fn git_untrimmed(&self, args: &[&str], stdin: &str) -> String {
     let mut child = Command::new("git")
       .current_dir(self.dir.join("repo"))
       .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -689,7 +693,7 @@ impl Host {
       .unwrap();
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success(), "git {args:?}");
-    String::from_utf8(output.stdout).unwrap().trim().to_string()
+    String::from_utf8(output.stdout).unwrap()
   }
 
   /// Commit `contents` as the Stack's one file.
@@ -719,8 +723,8 @@ impl Host {
     directory: &str,
     key: Option<&TestKey>,
   ) {
-    let unit = self
-      .git(&["show", &format!("{commit}:stacks/app/web.container")]);
+    let unit = format!("{commit}:stacks/app/web.container");
+    let unit = self.git_untrimmed(&["show", &unit], "");
     let files = shown(&[("web.container", '-', &unit)]);
     let message = format!(
       "Quomodo-Run-Directory: {directory}\nQuomodo-Files: {files}\n"
@@ -1025,6 +1029,27 @@ async fn deploys_only_what_core_read() {
   assert!(host.deploy_what(read).await.unwrap().is_some());
 }
 
+/// Signing is off here, as after a restart while Core prepared the deploy.
+#[tokio::test]
+async fn no_signed_deploy_once_signing_is_off() {
+  assert!(!enabled());
+  let e = error(
+    crate::quadlet::pull_or_clone_stack(
+      &stack(),
+      None,
+      None,
+      CoreRead::Commit(Some("abc")),
+      &mut Vec::new(),
+      &crate::api::Args {
+        core: String::new(),
+        id: Default::default(),
+      },
+    )
+    .await,
+  );
+  assert!(e.contains("no longer goes by signatures"), "{e}");
+}
+
 #[tokio::test]
 async fn checks_out_the_signed_bytes() {
   let host = Host::new("exact");
@@ -1161,6 +1186,7 @@ async fn a_damaged_record_is_not_ignored() {
 /// Someone's clone of the repo, a key in a file, and scripts/quomodo-sign.
 struct Laptop {
   dir: PathBuf,
+  script: PathBuf,
 }
 
 impl Laptop {
@@ -1172,7 +1198,9 @@ impl Laptop {
       assert!(command.output().unwrap().status.success());
     };
     run(Command::new("git").arg("clone").arg(origin).arg(&dir));
-    let laptop = Laptop { dir };
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+      .join("../../scripts/quomodo-sign");
+    let laptop = Laptop { dir, script };
     laptop.keygen("key");
     let policy =
       std::fs::read_to_string(&host.signed.policy).unwrap();
@@ -1214,10 +1242,8 @@ impl Laptop {
     key: &str,
     args: &[&str],
   ) -> Result<String, String> {
-    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
-      .join("../../scripts/quomodo-sign");
     let mut child = Command::new("python3")
-      .arg(script)
+      .arg(&self.script)
       .args(["--key", key])
       .args(args)
       .current_dir(&self.dir)
@@ -1250,6 +1276,8 @@ async fn deploys_what_quomodo_sign_signs() {
   let e = laptop.sign(&["web-01/app"]).unwrap_err();
   assert!(e.contains("Name its run directory"), "{e}");
   assert!(laptop.sign(&["web-01/app=stacks/none"]).is_err());
+  // Anyone who can push can push this, and Python calls it two lines.
+  host.git(&["tag", "quomodo/two\u{2028}lines/app/x"]);
   for bad in ["app", "web-01/..", "web-01/app/x", "web-01/app=../x"] {
     assert!(laptop.sign(&[bad]).is_err(), "{bad}");
   }
@@ -1305,6 +1333,40 @@ async fn deploys_what_quomodo_sign_signs() {
       laptop.sign(&["web-01/app", "--commit", name]).unwrap_err();
     assert!(e.contains("refs/heads/next"), "{e}");
   }
+}
+
+/// A release of `quomodo-sign` that reads a commit in another way than the
+/// host, and what the next one shows.
+#[tokio::test]
+async fn quomodo_sign_shows_what_another_release_did_not() {
+  let host = Host::new("releases");
+  let mut laptop = Laptop::new(&host);
+  laptop.sign(&["web-01/app=stacks/app"]).unwrap();
+  assert_eq!(host.deployed().await, "v1");
+
+  let script = laptop.script.clone();
+  let source = std::fs::read_to_string(&script).unwrap();
+  let misses = source.replace(
+    "        return files, sorted(skipped)\n",
+    "        files.pop('hidden.container', None)\n        return files, sorted(skipped)\n",
+  );
+  assert_ne!(source, misses);
+  laptop.script = host.dir.join("other-release");
+  std::fs::write(&laptop.script, misses).unwrap();
+  host.write("stacks/app/hidden.container", "hidden");
+  host.commit("v2");
+  let out = laptop.sign(&[]).unwrap();
+  assert!(out.contains("+v2") && !out.contains("hidden"), "{out}");
+  assert!(host.refused().await.contains("than the signer was shown"));
+
+  // The commit is the same, and what it holds was never shown.
+  laptop.script = script;
+  let out = laptop.sign(&[]).unwrap();
+  assert!(out.contains("so it shows every file"), "{out}");
+  assert!(out.contains("+hidden") && out.contains("+v2"), "{out}");
+  assert_eq!(host.deployed().await, "v2");
+  let out = laptop.sign(&[]).unwrap();
+  assert!(out.contains("Nothing to sign"), "{out}");
 }
 
 #[tokio::test]

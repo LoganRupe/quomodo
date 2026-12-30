@@ -228,7 +228,7 @@ way to log in that doesn't depend on either.
 | `not in this host's signers` | Someone else signed the newest tag, or your new key isn't in the policy. Find out which. To delete the tag: `git push origin :refs/tags/<tag>`. |
 | `it is older than ..., which this host has already deployed` | The newest tag was deleted, or the git server is hiding it. Sign again. |
 | `it is dated ..., and this host's clock says ...` | Fix the clock that is wrong, and sign again. If yours was over an hour ahead, `quomodo-sign` gives the command that deletes the tag first. |
-| `this host reads other files from its commit than the signer was shown` | `quomodo-sign` and the agent are of different releases, or someone made a commit that the two read differently. Update both, and sign the Stack again by name. If it is refused again, find out who made the commit. |
+| `this host reads other files from its commit than the signer was shown` | `quomodo-sign` and the agent are of different releases, or someone made a commit that the two read differently. Update both and sign again: `quomodo-sign` then shows every file. If it is refused again, find out who made the commit. |
 | `... and Core read ... Deploy again` | A signature came in while Core was preparing the deploy. If it says so each time, Core is older than the agent: update it. |
 | `must be owned by uid 0` or `must not be writable` | `chown root:root` and `chmod go-w` the path it names. |
 | `... is damaged` | The host lost its record of the newest tag. Check on your own machine that the newest tag is yours, then delete the file it names. |
