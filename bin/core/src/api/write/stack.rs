@@ -170,7 +170,7 @@ pub async fn refresh_stack_cache(
   // The latest files are worth storing even if the agent can't be asked.
   // A deploy asks again, and reports the error.
   let (awaiting_signature, signed) =
-    check_awaiting_signature(stack, repo.as_ref(), &contents)
+    check_awaiting_signature(stack, &contents)
       .await
       .unwrap_or_else(|e| {
         warn!(
@@ -212,10 +212,17 @@ pub async fn refresh_stack_cache(
     ));
   }
 
+  // Not over what a deploy that ended meanwhile stored. It read the latest
+  // files too.
   db_client()
     .stacks
     .update_one(
-      doc! { "name": &stack.name },
+      doc! {
+        "name": &stack.name,
+        "info.deployed_hash": &stack.info.deployed_hash,
+        "info.deployed_contents_hash":
+          &stack.info.deployed_contents_hash,
+      },
       doc! { "$set": { "info": info } },
     )
     .await

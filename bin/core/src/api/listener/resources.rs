@@ -22,10 +22,12 @@ use crate::{
   },
   helpers::update::init_execution_update,
   resource,
+  stack::signed::takes_only_signed,
 };
 
 use super::{
-  ANY_BRANCH, ListenerLockCache, coalesce::Coalescer, signed_stack,
+  ANY_BRANCH, ListenerLockCache, coalesce::Coalescer, is_signature,
+  stack_in_tag,
 };
 
 /// Coalesces webhook runs per resource and execution, so a burst of
@@ -276,13 +278,13 @@ pub async fn handle_stack_webhook_inner<
       .branch
   };
 
-  let matches =
-    match B::extract_branch(&body)?.as_deref().and_then(signed_stack)
-    {
-      Some(signed) => signed == stack.name,
-      None => B::branch_matches(&body, &branch)?,
-    };
-  if !matches {
+  // On a Server that only takes signed deploys, a signature for this Stack
+  // is what lets it deploy. The Server checks it when it does.
+  let signs_this =
+    B::extract_branch(&body)?.as_deref().and_then(stack_in_tag)
+      == Some(stack.name.as_str())
+      && takes_only_signed(&stack).await;
+  if !signs_this && !B::branch_matches(&body, &branch)? {
     return Ok(());
   }
 
@@ -434,11 +436,8 @@ pub async fn handle_procedure_webhook<B: super::ExtractBranch>(
   }
 
   if target_branch != ANY_BRANCH
-    && B::extract_branch(&body)?
-      .as_deref()
-      .and_then(signed_stack)
-      .is_none()
     && !B::branch_matches(&body, target_branch)?
+    && !is_signature::<B>(&body).await
   {
     return Ok(());
   }
@@ -498,6 +497,13 @@ pub async fn handle_action_webhook<B: super::ExtractBranch>(
   let lock = action_locks().get_or_insert_default(&action.id).await;
   let _lock = lock.lock().await;
 
+  let target_branch = if target_branch != ANY_BRANCH
+    && is_signature::<B>(&body).await
+  {
+    ANY_BRANCH
+  } else {
+    target_branch
+  };
   let Some(args) = action_webhook_args::<B>(&body, target_branch)?
   else {
     return Ok(());
@@ -533,7 +539,7 @@ fn action_webhook_args<B: super::ExtractBranch>(
     let branch = branch
       .as_deref()
       .context("Webhook payload has no ref for branch filtering")?;
-    if branch != target_branch && signed_stack(branch).is_none() {
+    if branch != target_branch {
       debug!(
         "Ignoring webhook | push to branch '{branch}' does not match expected branch '{target_branch}'"
       );
@@ -583,17 +589,24 @@ mod tests {
     assert!(B::branch_matches(push, "main").unwrap());
     assert!(!B::branch_matches(push, "other").unwrap());
 
-    // What quomodo-sign pushes counts as a push to any branch.
+    // By itself, what quomodo-sign pushes matches no branch.
     let signed =
       r#"{"ref":"refs/tags/quomodo/web-01/app/20260101T000000Z"}"#;
     assert!(
-      action_webhook_args::<B>(signed, "main").unwrap().is_some()
+      action_webhook_args::<B>(signed, "main").unwrap().is_none()
     );
+    assert!(!B::branch_matches(signed, "main").unwrap());
     let branch = B::extract_branch(signed).unwrap().unwrap();
-    assert_eq!(signed_stack(&branch), Some("app"));
-    for other in ["main", "refs/tags/v1", "refs/tags/quomodo/web-01"]
-    {
-      assert_eq!(signed_stack(other), None);
+    assert_eq!(stack_in_tag(&branch), Some("app"));
+    for other in [
+      "main",
+      "quomodo/web-01/app/20260101T000000Z",
+      "refs/tags/v1",
+      "refs/tags/quomodo/web-01/app",
+      "refs/tags/quomodo/web-01/app/latest",
+      "refs/tags/quomodo/web-01/app/20260101T000000Z/x",
+    ] {
+      assert_eq!(stack_in_tag(other), None, "{other}");
     }
 
     for invalid in ["{", r#"{"ref":42}"#, r#"{"ref":[]}"#] {

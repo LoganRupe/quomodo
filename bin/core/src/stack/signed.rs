@@ -9,6 +9,7 @@ use periphery_client::api::quadlet::{GetSignedCommit, SignedCommit};
 
 use crate::{
   helpers::{periphery_client, stack_git_token},
+  resource,
   state::server_status_cache,
 };
 
@@ -40,26 +41,36 @@ pub async fn takes_only_signed(stack: &Stack) -> bool {
 }
 
 /// Ask the agent. An error if it refuses the newest signature.
-pub async fn get_signed_stack(
+pub async fn get_signed_commit(
   stack: &Stack,
-  repo: Option<&Repo>,
-  latest: &RemoteStackContents,
-) -> anyhow::Result<SignedStack> {
+) -> anyhow::Result<SignedCommit> {
   let server = stack_server(stack).await?;
   let mut stack = stack.clone();
-  let mut repo = repo.cloned();
+  let mut repo = if stack.config.linked_repo.is_empty() {
+    None
+  } else {
+    Some(resource::get::<Repo>(&stack.config.linked_repo).await?)
+  };
   let git_token = stack_git_token(&mut stack, repo.as_mut()).await?;
-  let SignedCommit { commit, sign } = periphery_client(&server)
+  periphery_client(&server)
     .await?
     .request(GetSignedCommit {
-      stack: stack.clone(),
+      stack,
       repo,
       git_token,
     })
-    .await?;
+    .await
+}
+
+pub async fn get_signed_stack(
+  stack: &Stack,
+  latest: &RemoteStackContents,
+) -> anyhow::Result<SignedStack> {
+  let SignedCommit { commit, sign } =
+    get_signed_commit(stack).await?;
   let contents = match commit {
     Some(commit) => Some(
-      get_repo_stack_contents_at(&stack, &latest.clone, &commit)
+      get_repo_stack_contents_at(stack, &latest.clone, &commit)
         .await?,
     ),
     None => None,
@@ -71,7 +82,6 @@ pub async fn get_signed_stack(
 /// it took asking.
 pub async fn check_awaiting_signature(
   stack: &Stack,
-  repo: Option<&Repo>,
   latest: &RemoteStackContents,
 ) -> anyhow::Result<(Option<String>, Option<SignedStack>)> {
   let Some(latest_hash) = files_hash(latest) else {
@@ -97,7 +107,7 @@ pub async fn check_awaiting_signature(
   if deployed_hash.as_ref() == Some(&latest_hash) {
     return Ok((None, None));
   }
-  let signed = get_signed_stack(stack, repo, latest).await?;
+  let signed = get_signed_stack(stack, latest).await?;
   let signed_hash = signed.contents.as_ref().map(files_hash);
   let awaiting =
     is_awaiting(&latest_hash, deployed_hash, signed_hash);

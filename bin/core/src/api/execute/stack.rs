@@ -160,9 +160,7 @@ impl Resolve<ExecuteArgs> for DeployStack {
     } else if signed.is_some() {
       signed
     } else {
-      get_signed_stack(&stack, repo.as_ref(), &latest)
-        .await?
-        .into()
+      get_signed_stack(&stack, &latest).await?.into()
     };
     let sign = signed.as_ref().map(|signed| signed.sign.clone());
     let signed = match signed.map(|signed| signed.contents) {
@@ -527,47 +525,44 @@ pub async fn decide_if_changed(
     .map(|s| s.curr.state)
     .unwrap_or_default();
 
-  if state == StackState::Running
-    && is_deployed(&stack, &latest).await?
-  {
-    update.push_simple_log(
-      "Diff stack files",
-      String::from("Deploy cancelled after no changes detected."),
-    );
+  // A host that only takes signed deploys would deploy its signed commit,
+  // whatever the latest files are.
+  let signed = if !takes_only_signed(&stack).await {
+    None
+  } else if signed.is_some() {
+    signed
+  } else {
+    get_signed_stack(&stack, &latest).await?.into()
+  };
+  let would_deploy = match &signed {
+    Some(signed) => signed.contents.as_ref(),
+    None => Some(&latest),
+  };
+  let unchanged = match would_deploy {
+    Some(contents) => {
+      state == StackState::Running
+        && is_deployed(&stack, contents).await?
+    }
+    None => true,
+  };
+  if unchanged {
+    update.logs.push(match &signed {
+      Some(signed)
+        if would_deploy.map(files_hash)
+          != Some(files_hash(&latest)) =>
+      {
+        waiting_log(
+          "Nothing new is signed for this Stack, so nothing was deployed.",
+          &signed.sign,
+        )
+      }
+      _ => Log::simple(
+        "Diff stack files",
+        String::from("Deploy cancelled after no changes detected."),
+      ),
+    });
     update.finalize();
     return Ok(IfChanged::Skip(update));
-  }
-
-  // A host that only takes signed deploys would deploy its signed commit.
-  if takes_only_signed(&stack).await {
-    let signed = match signed {
-      Some(signed) => signed,
-      None => {
-        let repo = if stack.config.linked_repo.is_empty() {
-          None
-        } else {
-          resource::get::<Repo>(&stack.config.linked_repo)
-            .await?
-            .into()
-        };
-        get_signed_stack(&stack, repo.as_ref(), &latest).await?
-      }
-    };
-    let waiting = match &signed.contents {
-      None => true,
-      Some(contents) => {
-        state == StackState::Running
-          && is_deployed(&stack, contents).await?
-      }
-    };
-    if waiting {
-      update.logs.push(waiting_log(
-        "Nothing new is signed for this Stack, so nothing was deployed.",
-        &signed.sign,
-      ));
-      update.finalize();
-      return Ok(IfChanged::Skip(update));
-    }
   }
 
   // Don't actually send it here, let the handler send it after it can set action state.
