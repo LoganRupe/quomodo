@@ -38,7 +38,7 @@ use crate::{
   },
   auth::KomodoAuthImpl,
   config::core_config,
-  helpers::update::init_execution_update,
+  helpers::update::{init_execution_update, resolve_execution},
   network, resource,
   state::db_client,
 };
@@ -80,15 +80,17 @@ pub async fn run_startup_actions() {
       }
     };
 
-    if let Err(e) = (RunAction {
-      action: name.clone(),
-      args: Default::default(),
-    })
-    .resolve(&ExecuteArgs {
-      user: action_user().to_owned(),
-      update,
-      task_id: Uuid::new_v4(),
-    })
+    if let Err(e) = resolve_execution(
+      RunAction {
+        action: name.clone(),
+        args: Default::default(),
+      },
+      &ExecuteArgs {
+        user: action_user().to_owned(),
+        update,
+        task_id: Uuid::new_v4(),
+      },
+    )
     .await
     {
       error!(

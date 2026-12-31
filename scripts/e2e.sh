@@ -17,7 +17,8 @@
 #      when it comes back; an [[alerter]] in a ResourceSync file is created
 #      by RunSync, and a RunSync restricted to it deploys no other Stack
 #      in the file; a RunSync whose deploy errors on a missing secret
-#      succeeds, and that DeployStack's Update is closed as failed;
+#      succeeds, and that DeployStack's Update is closed as failed; so is
+#      that of a push webhook's deploy and of a scheduled Action that error;
 #      WriteSyncFileContents can't write outside a files on
 #      host sync's directory through .., an absolute path or a symlink
 #  1d. a Stack's run_directory of / reads its repo root; .., .git and a
@@ -497,6 +498,27 @@ elif cmd == "sync-failed-deploy":
     r = api("write", "DeleteStack", {"id": st_id})
     if "error" in r: raise SystemExit("DeleteStack failed: %s" % r["error"])
     print("RunSync succeeded, DeployStack Complete and failed")
+elif cmd == "create-failing-action":
+    # Runs every second, and errors on its arguments before it starts.
+    r = api("write", "CreateAction", {"name": "e2e-failing", "config": {"schedule_format": "Cron", "schedule": "* * * * * *", "schedule_alert": False, "arguments_format": "json", "arguments": "{"}})
+    if "error" in r: raise SystemExit("CreateAction failed: %s" % r["error"])
+elif cmd == "failed-update":
+    # Waits for a run nobody holds the Update of, checks that Update is closed
+    # as failed with the error in it, then deletes the resource.
+    typ, name, operation, error = sys.argv[2:6]
+    rid = update_id(api("read", "Get" + typ, {typ.lower(): name}))
+    d = {}
+    for _ in range(20):
+        ups = api("read", "ListUpdates", {"query": {"target.type": typ, "target.id": rid, "operation": operation}})["updates"]
+        # The oldest: a schedule may have just started another.
+        if ups: d = api("read", "GetUpdate", {"id": ups[-1]["id"]})
+        if d.get("status") == "Complete": break
+        time.sleep(1)
+    errors = "".join(l["stderr"] for l in d.get("logs", []) if not l["success"])
+    if d.get("status") != "Complete" or d["success"] or error not in errors: raise SystemExit("the %s Update is %s, success %s, errors %r" % (operation, d.get("status"), d.get("success"), errors))
+    r = api("write", "Delete" + typ, {"id": rid})
+    if "error" in r: raise SystemExit("Delete%s failed: %s" % (typ, r["error"]))
+    print("%s Complete and failed" % operation)
 elif cmd == "sync-signed":
     # RunSync with deploy = true on the Stack as it is, or as E2E_COPY is, and
     # any config given; prints what it deployed.
@@ -710,6 +732,15 @@ SYNC_RESTRICTED=$($API sync-restricted 2>&1) || fail "$SYNC_RESTRICTED"
 echo "restricted sync: $SYNC_RESTRICTED"
 SYNC_FAILED=$($API sync-failed-deploy 2>&1) || fail "$SYNC_FAILED"
 echo "sync with a failed deploy: $SYNC_FAILED"
+HOOK_API="env E2E_STACK=e2e-failing E2E_RUN_DIR=no-secret $API"
+$HOOK_API create-stack >/dev/null
+$HOOK_API update-stack '{"secrets_collection": "e2e-none", "webhook_secret": "e2e-hook-secret", "webhook_force_deploy": true}'
+$HOOK_API push-hook refs/heads/main
+HOOK_FAILED=$($API failed-update Stack e2e-failing DeployStack "Failed to resolve secrets from collection 'e2e-none'" 2>&1) || fail "$HOOK_FAILED"
+echo "push webhook with a failed deploy: $HOOK_FAILED"
+$API create-failing-action
+SCHEDULE_FAILED=$($API failed-update Action e2e-failing RunAction "Failed to parse default Action arguments" 2>&1) || fail "$SCHEDULE_FAILED"
+echo "scheduled Action that errors: $SCHEDULE_FAILED"
 SYNC_PATHS=$($API sync-paths 2>&1) || fail "$SYNC_PATHS"
 echo "sync paths: $SYNC_PATHS"
 STACK_PATHS=$($API stack-paths 2>&1) || fail "$STACK_PATHS"

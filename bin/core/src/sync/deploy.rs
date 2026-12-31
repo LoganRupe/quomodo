@@ -17,12 +17,11 @@ use komodo_client::{
     user::sync_user,
   },
 };
-use mogh_resolver::Resolve;
 use uuid::Uuid;
 
 use crate::{
   api::execute::{ExecuteArgs, ExecuteRequest},
-  helpers::update::{close_failed_update, init_execution_update},
+  helpers::update::{init_execution_update, resolve_execution},
   state::stack_status_cache,
 };
 
@@ -87,24 +86,16 @@ pub async fn deploy_from_cache(
               let ExecuteRequest::DeployStack(req) = req else {
                 unreachable!()
               };
-              let update_id = update.id.clone();
-              let res = req
-                .resolve(&ExecuteArgs {
+              resolve_execution(
+                req,
+                &ExecuteArgs {
                   user: user.to_owned(),
                   update,
                   task_id: id,
-                })
-                .await
-                .map_err(|e| format_serror(&e.error.into()));
-              if let Err(error) = &res
-                && let Err(e) =
-                  close_failed_update(&update_id, error.clone()).await
-              {
-                warn!(
-                  "Failed to close update {update_id} of failed sync deploy | {e:#}"
-                );
-              }
-              res
+                },
+              )
+              .await
+              .map_err(|e| format_serror(&e.error.into()))
             }
             _ => unreachable!(),
           }
