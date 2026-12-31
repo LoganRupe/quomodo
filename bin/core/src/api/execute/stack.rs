@@ -10,13 +10,17 @@ use komodo_client::{
     FileContents,
     permission::PermissionLevel,
     repo::Repo,
+    server::Server,
     stack::{QuadletUnit, Stack, StackInfo, StackState},
     update::{Log, Update},
     user::User,
   },
 };
 use mogh_resolver::Resolve;
-use periphery_client::api::quadlet::{self, StackUnitAction};
+use periphery_client::api::{
+  GetVersion,
+  quadlet::{self, StackUnitAction},
+};
 
 use crate::{
   api::write::{Refreshed, refresh_stack_cache},
@@ -267,6 +271,7 @@ impl Resolve<ExecuteArgs> for DeployStack {
       file_contents,
       remote_errors,
       contents_hash,
+      modes_hash,
       commit_hash,
       commit_message,
     } = periphery_client(&server)
@@ -287,6 +292,7 @@ impl Resolve<ExecuteArgs> for DeployStack {
       .await?;
 
     update.logs.extend(logs);
+    let contents_hash = modes_hash.or(contents_hash);
 
     if deployed
       && let Some((sign, _, signed)) = &signed
@@ -536,6 +542,21 @@ impl Resolve<ExecuteArgs> for DeployStackIfChanged {
   }
 }
 
+/// Whether the stack's agent counts executable bits in the hash it returns.
+/// One that doesn't answer is taken to: then a match only comes from a hash
+/// that counted them.
+async fn agent_counts_modes(stack: &Stack) -> bool {
+  let version = async {
+    let server =
+      resource::get::<Server>(&stack.config.server_id).await?;
+    periphery_client(&server)
+      .await?
+      .request(GetVersion {})
+      .await
+  };
+  version.await.map(|v| v.modes_hash).unwrap_or(true)
+}
+
 /// What `DeployStackIfChanged` decided, before anything deploys.
 pub enum IfChanged {
   /// Nothing to deploy: the contents are unchanged, or another action on
@@ -667,8 +688,12 @@ async fn is_deployed(
     resolve_stack_secrets(stack, &contents.files, &contents.blobs)
       .await?
   };
+  // An agent up to 0.8.10 leaves executable bits out of the hash it
+  // returned, so counting them here would never match it.
+  let modes =
+    contents.executable.is_empty() || agent_counts_modes(stack).await;
   Ok(
-    contents.contents_hash(&resolved.hashes)
+    contents.contents_hash(modes, &resolved.hashes)
       == stack.info.deployed_contents_hash,
   )
 }
@@ -1028,6 +1053,8 @@ impl Resolve<ExecuteArgs> for DestroyStack {
 
 #[cfg(test)]
 mod tests {
+  use periphery_client::api::GetVersionResponse;
+
   use super::*;
 
   #[test]
@@ -1049,5 +1076,12 @@ mod tests {
       info.get_str("info.deployed_hash").unwrap(),
       "aaaaaaaaa"
     );
+  }
+
+  #[test]
+  fn an_older_agent_does_not_count_modes() {
+    let old: GetVersionResponse =
+      serde_json::from_str(r#"{"version":"0.8.10"}"#).unwrap();
+    assert!(!old.modes_hash);
   }
 }

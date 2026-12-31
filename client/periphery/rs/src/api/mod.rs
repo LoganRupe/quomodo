@@ -46,6 +46,10 @@ pub struct GetVersion {}
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct GetVersionResponse {
   pub version: String,
+  /// Whether the agent sends `DeployStackResponse::modes_hash`. Agents
+  /// up to 0.8.10 don't.
+  #[serde(default)]
+  pub modes_hash: bool,
 }
 
 //

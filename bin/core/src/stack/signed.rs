@@ -153,8 +153,9 @@ pub fn check_waiting(
   }
 }
 
+/// Counts executable bits, as a signature does.
 pub fn files_hash(contents: &RemoteStackContents) -> Option<String> {
-  contents.contents_hash(&Default::default())
+  contents.contents_hash(true, &Default::default())
 }
 
 pub fn waiting_log(what: &str, sign: &str) -> Log {
@@ -178,8 +179,13 @@ mod tests {
       hash: Some(format!("commit-{contents}")),
       files: vec![FileContents {
         path: String::from("web.container"),
-        contents: contents.to_string(),
+        contents: contents.trim_end_matches("+x").to_string(),
       }],
+      executable: contents
+        .ends_with("+x")
+        .then(|| String::from("web.container"))
+        .into_iter()
+        .collect(),
       ..Default::default()
     };
     let check = |latest: &str, signed: Option<&str>, deployed| {
@@ -216,5 +222,12 @@ mod tests {
     // The signed one runs, and more was merged since, or not.
     assert_eq!(check("new", Some("old"), Some("old")), signature);
     assert_eq!(check("new", Some("new"), Some("new")), nothing);
+    // Only the executable bit differs.
+    assert_eq!(check("v1+x", Some("v1"), Some("v1")), signature);
+    assert_eq!(
+      check("v1+x", Some("v1+x"), Some("v1")),
+      deploy("v1+x")
+    );
+    assert_eq!(check("v1+x", Some("v1+x"), Some("v1+x")), nothing);
   }
 }

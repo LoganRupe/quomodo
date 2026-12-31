@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
 use anyhow::{Context, anyhow};
 use command::{
@@ -137,6 +137,7 @@ impl Resolve<crate::api::Args> for DeployStack {
         return Ok(res);
       }
     };
+    prepared.executable = read.executable;
     if let Err(e) = crate::host::preflight(&prepared) {
       res.logs.push(Log::error(
         "Rootless Checks",
@@ -179,11 +180,16 @@ impl Resolve<crate::api::Args> for DeployStack {
       return Ok(res);
     }
     res.units = units_only(&prepared.units);
-    res.contents_hash = Some(quadlet::contents_hash(
-      &read.files,
-      &read.blobs,
-      &prepared.secret_hashes,
-    ));
+    let hash = |executable: &BTreeSet<String>| {
+      quadlet::contents_hash(
+        &read.files,
+        &read.blobs,
+        executable,
+        &prepared.secret_hashes,
+      )
+    };
+    res.contents_hash = Some(hash(&BTreeSet::new()));
+    res.modes_hash = Some(hash(&prepared.executable));
     res.logs.push(Log::simple(
       "Units",
       prepared
@@ -216,13 +222,32 @@ impl Resolve<crate::api::Args> for DeployStack {
       ));
     }
 
-    let previous = match state::load(&stack.name).await {
+    let mut previous = match state::load(&stack.name).await {
       Ok(p) => p,
       Err(e) => {
         warn!("Ignoring unreadable stack state | {e:#}");
         None
       }
     };
+
+    // An older agent didn't save which files were executable. The
+    // installed ones still show it.
+    if let Some(previous) = &mut previous
+      && previous.executable.is_none()
+    {
+      match quadlet::read_installed_files(&stack_quadlet_dir(
+        &stack.name,
+      ))
+      .await
+      {
+        Ok(installed) => {
+          previous.executable = Some(installed.executable)
+        }
+        Err(e) => {
+          warn!("Can't read the installed files' modes | {e:#}")
+        }
+      }
+    }
 
     // 3. Registry login + pull
     if !stack.config.registry_provider.is_empty()

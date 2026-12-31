@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use crate::{
   api::execute::{ExecuteArgs, ExecuteRequest},
-  helpers::update::init_execution_update,
+  helpers::update::{close_failed_update, init_execution_update},
   state::stack_status_cache,
 };
 
@@ -81,17 +81,30 @@ pub async fn deploy_from_cache(
                 no_cache: false,
               });
 
-              let update = init_execution_update(&req, user).await?;
+              let update = init_execution_update(&req, user)
+                .await
+                .map_err(|e| format_serror(&e.into()))?;
               let ExecuteRequest::DeployStack(req) = req else {
                 unreachable!()
               };
-              req
+              let update_id = update.id.clone();
+              let res = req
                 .resolve(&ExecuteArgs {
                   user: user.to_owned(),
                   update,
                   task_id: id,
                 })
                 .await
+                .map_err(|e| format_serror(&e.error.into()));
+              if let Err(error) = &res
+                && let Err(e) =
+                  close_failed_update(&update_id, error.clone()).await
+              {
+                warn!(
+                  "Failed to close update {update_id} of failed sync deploy | {e:#}"
+                );
+              }
+              res
             }
             _ => unreachable!(),
           }
@@ -129,7 +142,7 @@ pub async fn deploy_from_cache(
             colored("FAILURE", Color::Red),
             bold(variant),
             bold(name),
-            format_serror(&e.error.into())
+            e
           ));
         }
       }

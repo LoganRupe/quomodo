@@ -16,7 +16,9 @@
 #      ServerUnreachable alert when the agent stops, and the resolved alert
 #      when it comes back; an [[alerter]] in a ResourceSync file is created
 #      by RunSync, and a RunSync restricted to it deploys no other Stack
-#      in the file; WriteSyncFileContents can't write outside a files on
+#      in the file; a RunSync whose deploy errors on a missing secret
+#      succeeds, and that DeployStack's Update is closed as failed;
+#      WriteSyncFileContents can't write outside a files on
 #      host sync's directory through .., an absolute path or a symlink
 #  1d. a Stack's run_directory of / reads its repo root; .., .git and a
 #      symlink out of the repo are refused, and a commit that is an
@@ -36,6 +38,10 @@
 #      restarts its container, and nothing else
 #   8. a changed binary file in the build context does the same
 #   9. a changed file the build's .containerignore excludes does not rebuild
+#  9e. a commit that only runs chmod +x on a mounted file and a build context
+#      file restarts the units reading them and nothing else, then nothing
+#      again; a state file from an agent that didn't record modes restarts
+#      nothing for the files already executable
 #  9c. DeployStack with no_cache rebuilds the .build through a drop-in it
 #      removes after, shows a Rebuild Images stage with the old and new
 #      image IDs, and restarts the container once; a reproducible build
@@ -66,8 +72,9 @@
 #  12. with signed_deploys on, a Stack nobody signed waits, and that is no
 #      failure, also one deployed before that or created while the agent
 #      was away; quomodo-sign signs it and the
-#      push webhook deploys it; what is merged after that waits while the
-#      signed commit keeps running and restarts; signing an older commit goes
+#      push webhook deploys it; what is merged after that waits, also a
+#      chmod +x alone, while the signed commit keeps running and restarts;
+#      signing an older commit goes
 #      back to it, by a webhook or a ResourceSync. Refused: a tag by another
 #      key, an older tag, a pre deploy command, another run directory,
 #      DestroyStack, PruneSystem and CloneRepo. A rootless agent refuses a
@@ -228,6 +235,14 @@ UserNS=keep-id
 Exec=sleep infinity
 [Install]
 WantedBy=multi-user.target
+UNIT
+# For step 1c: a stack with a secret and no vault to read it from, so its
+# deploy errors.
+mkdir -p "$WORK/git/work/no-secret"
+cat > "$WORK/git/work/no-secret/no-secret.container" <<UNIT
+[Container]
+Image=docker.io/library/alpine:3.20
+Secret=[[E2E_MISSING]],type=env,target=MISSING
 UNIT
 # For step 1d: a committed symlink to a directory outside Core's clone.
 mkdir -p "$WORK/stack-outside" && echo "untouched" > "$WORK/stack-outside/sentinel"
@@ -461,6 +476,27 @@ elif cmd == "sync-restricted":
     if deploys: raise SystemExit("a restricted RunSync deployed outside its restriction: %s" % deploys)
     if "error" not in api("read", "GetStack", {"stack": "e2e-unpicked"}): raise SystemExit("the unpicked Stack was created")
     print("only e2e-picked synced")
+elif cmd == "sync-failed-deploy":
+    # A deploy that errors in a RunSync closes its own Update as failed. The
+    # RunSync still succeeds, with the failure in its log.
+    contents = '[[stack]]\nname = "e2e-no-secret"\ndeploy = true\n[stack.config]\nserver_id = "%s"\ngit_provider = "$BRIDGE_IP:$GIT_PORT"\ngit_https = false\nrepo = "e2e.git"\nbranch = "main"\nrun_directory = "no-secret"\nsecrets_collection = "e2e-none"\n' % SERVER
+    error = "Failed to resolve secrets from collection 'e2e-none'"
+    r = api("write", "CreateResourceSync", {"name": "e2e-failed-deploy", "config": {"file_contents": contents}})
+    if "error" in r: raise SystemExit("CreateResourceSync failed: %s" % r["error"])
+    u = execute("RunSync", {"sync": "e2e-failed-deploy"})
+    if not u["success"]: raise SystemExit("RunSync failed: %s" % [l["stderr"][-500:] for l in u["logs"]])
+    line = "".join(l["stdout"] for l in u["logs"] if l["stage"] == "Sync Deploy")
+    if "FAILURE" not in line or error not in line: raise SystemExit("the RunSync log does not show the failed deploy: %r" % line)
+    st_id = update_id(api("read", "GetStack", {"stack": "e2e-no-secret"}))
+    ups = api("read", "ListUpdates", {"query": {"target.type": "Stack", "target.id": st_id, "operation": "DeployStack"}})["updates"]
+    if len(ups) != 1: raise SystemExit("expected one DeployStack Update, got %r" % ups)
+    # The RunSync waited for the deploy, so its Update is already closed.
+    d = api("read", "GetUpdate", {"id": ups[0]["id"]})
+    errors = "".join(l["stderr"] for l in d["logs"] if not l["success"])
+    if d["status"] != "Complete" or d["success"] or error not in errors: raise SystemExit("the DeployStack Update is %s, success %s, errors %r" % (d["status"], d["success"], errors))
+    r = api("write", "DeleteStack", {"id": st_id})
+    if "error" in r: raise SystemExit("DeleteStack failed: %s" % r["error"])
+    print("RunSync succeeded, DeployStack Complete and failed")
 elif cmd == "sync-signed":
     # RunSync with deploy = true on the Stack as it is, or as E2E_COPY is, and
     # any config given; prints what it deployed.
@@ -514,7 +550,8 @@ elif cmd == "stack-paths":
         if "error" in r: raise SystemExit("DeleteStack %s failed: %s" % (config, r["error"]))
         return i
     files = lambda i: [f["path"] for f in i.get("remote_contents") or []]
-    root = info("e2e-path-root", run_directory="/")
+    # The root holds step 1c's secret, which needs a collection to be named.
+    root = info("e2e-path-root", run_directory="/", secrets_collection="e2e-none")
     if "$STACK/web.container" not in files(root) or root.get("remote_errors"):
         raise SystemExit("run_directory / did not read the repo root: %s %s" % (files(root)[:20], root.get("remote_errors")))
     for d in ["..", "../../../..", ".git", "outside"]:
@@ -671,6 +708,8 @@ SYNCED=$($API sync-alerter 2>&1) || fail "$SYNCED"
 echo "synced alerter: $SYNCED"
 SYNC_RESTRICTED=$($API sync-restricted 2>&1) || fail "$SYNC_RESTRICTED"
 echo "restricted sync: $SYNC_RESTRICTED"
+SYNC_FAILED=$($API sync-failed-deploy 2>&1) || fail "$SYNC_FAILED"
+echo "sync with a failed deploy: $SYNC_FAILED"
 SYNC_PATHS=$($API sync-paths 2>&1) || fail "$SYNC_PATHS"
 echo "sync paths: $SYNC_PATHS"
 STACK_PATHS=$($API stack-paths 2>&1) || fail "$STACK_PATHS"
@@ -804,6 +843,28 @@ $API DeployStackIfChanged
 [ "$(hexec podman inspect -f '{{.Id}}' e2e-app)" = "$APP_ID_BEFORE" ] || fail "app was rebuilt for an ignored file"
 hexec podman exec e2e-app test ! -e /app/README.md || fail "README.md is in the image despite .containerignore"
 echo "app untouched"
+
+log "9e. a commit that only changes executable bits restarts the units reading the files"
+ids() { hexec podman inspect -f '{{.Id}}' "$@"; }
+WEB_ID_BEFORE=$(ids e2e-web); APP_ID_BEFORE=$(ids e2e-app); WORKER_ID_BEFORE=$(ids e2e-worker)
+hexec podman exec e2e-app test ! -x /app/version || fail "version is executable already"
+chmod +x "$WORK/git/work/$STACK/motd.txt" "$WORK/git/work/$STACK/app/version"
+publish "v7b chmod"
+$API DeployStackIfChanged
+[ "$(ids e2e-web)" != "$WEB_ID_BEFORE" ] || fail "web was not restarted after its motd became executable"
+[ "$(ids e2e-app)" != "$APP_ID_BEFORE" ] || fail "app was not rebuilt after a context file became executable"
+[ "$(ids e2e-worker)" = "$WORKER_ID_BEFORE" ] || fail "worker was recreated by a mode change it does not read"
+hexec podman exec e2e-web test -x /motd.txt || fail "motd is not executable in web"
+hexec podman exec e2e-app test -x /app/version || fail "version is not executable in the image"
+$API DeployStackIfChanged | grep -q '"noop": true' || fail "Core and the agent disagree about executable bits"
+# As after an upgrade: the saved state says nothing about modes.
+STATE=$(hexec find / -xdev -path "*/state/$STACK.json" | head -1)
+hexec cat "$STATE" | python3 -c 'import json, sys; s = json.load(sys.stdin); del s["executable"]; print(json.dumps(s))' > "$WORK/old-state.json"
+docker exec -i "$HOST_NAME" tee "$STATE" < "$WORK/old-state.json" >/dev/null
+WEB_ID_BEFORE=$(ids e2e-web); APP_ID_BEFORE=$(ids e2e-app)
+$API DeployStack
+[ "$(ids e2e-web) $(ids e2e-app)" = "$WEB_ID_BEFORE $APP_ID_BEFORE" ] || fail "a state file without modes restarted units"
+echo "web and app restarted once, worker untouched"
 
 log "9c. no_cache rebuilds a .build from scratch and restarts its container only if the image changed"
 # A step that differs every build, so a rebuild without cache makes a new image.
@@ -1268,6 +1329,18 @@ for i in $(seq 1 30); do [ "$($SG state)" = running ] && break; sleep 2; done
 [ "$($SG awaiting)" = no ] || fail "still awaiting a signature after a signed deploy"
 $SG DeployStackIfChanged | grep -q '"noop": true' || fail "a second DeployStackIfChanged redeployed the signed commit"
 echo "signed: the push webhook deployed v1"
+
+# The signature covers executable bits, so changing one waits for the next.
+chmod +x "$WORK/git/work/signed/signed.container"; publish "signed v1, executable"
+awaits "$SG" "web-01/$SG_STACK=signed" || fail "a changed executable bit does not show as awaiting a signature"
+expect "Waiting for a signature" $SG try DeployStackIfChanged "{\"stack\": \"$SG_STACK\"}"
+hexec test ! -x $SG_DIR/signed.container || fail "an executable bit nobody signed was installed"
+sign "web-01/$SG_STACK" >/dev/null || fail "quomodo-sign failed for an executable bit"
+$SG DeployStackIfChanged | grep -q '"noop": false' || fail "a signed executable bit did not deploy"
+hexec test -x $SG_DIR/signed.container || fail "a signed executable bit was not installed"
+$SG DeployStackIfChanged | grep -q '"noop": true' || fail "a signed executable bit deployed twice"
+[ "$($SG awaiting)" = no ] || fail "still awaiting a signature for an executable bit that is signed"
+echo "an executable bit alone: waits, and deploys once it is signed"
 
 # What ran before signing was on is deployed once it is signed, which
 # restarts nothing. What is merged after that waits.

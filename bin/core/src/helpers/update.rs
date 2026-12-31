@@ -80,6 +80,22 @@ pub async fn update_update(update: Update) -> anyhow::Result<()> {
   Ok(())
 }
 
+/// Closes the stored update of an execution which returned Err,
+/// with the error log attached.
+pub async fn close_failed_update(
+  update_id: &str,
+  error: String,
+) -> anyhow::Result<Update> {
+  let mut update = find_one_by_id(&db_client().updates, update_id)
+    .await
+    .context("Failed to query to db")?
+    .context("no update exists with given id")?;
+  update.push_error_log("Execution error", error);
+  update.finalize();
+  update_update(update.clone()).await?;
+  Ok(update)
+}
+
 async fn update_list_item(
   update: Update,
 ) -> anyhow::Result<UpdateListItem> {

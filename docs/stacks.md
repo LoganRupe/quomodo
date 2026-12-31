@@ -63,7 +63,7 @@ File modes are copied too, so a script in a build context stays executable.
 
 ## What a deploy restarts
 
-`DeployStackIfChanged` does nothing unless the repo commit, a file, or a
+`DeployStackIfChanged` does nothing unless a file, its executable bit, or a
 resolved secret value changed, or the stack is not running. It also skips a
 stack that another action, such as a deploy, is still running on. Files that
 changed after that action started deploy on the next run.
@@ -91,6 +91,9 @@ When it does deploy, and for a plain `DeployStack`:
 - A changed file in a `.build` context rebuilds the image and restarts the
   containers using it. Files the build's `.containerignore` or
   `.dockerignore` excludes don't count.
+- A config or build context file that only gained or lost its executable bit
+  (`chmod +x`) counts as changed. Its contents are the same, so the Changes
+  view doesn't list it.
 - A changed secret value restarts the units that reference it.
 - A unit that failed, or never started, starts again even with nothing
   changed. A unit that ran and exited on its own, like an init container,

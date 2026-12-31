@@ -1,7 +1,10 @@
 //! Per-stack state the agent keeps between deploys, so it can tell which
 //! units need a restart. Lives under `${root_directory}/state/<stack>.json`.
 
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+  collections::{BTreeMap, BTreeSet},
+  path::PathBuf,
+};
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
@@ -13,6 +16,10 @@ pub struct StackState {
   /// Relative path -> sha256 of the contents written to the quadlet dir.
   #[serde(default)]
   pub files: BTreeMap<String, String>,
+  /// The files written with the executable bit. `None` in a state saved
+  /// by an agent up to 0.8.10.
+  #[serde(default)]
+  pub executable: Option<BTreeSet<String>>,
   /// Podman secret name -> sha256 of the secret value.
   #[serde(default)]
   pub secrets: BTreeMap<String, String>,

@@ -1,7 +1,6 @@
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow};
-use database::mungos::by_id::find_one_by_id;
 use formatting::{Color, bold, colored, format_serror, muted};
 use futures_util::future::join_all;
 use komodo_client::{
@@ -29,12 +28,14 @@ use crate::{
   },
   config::core_config,
   resource::{KomodoResource, list_full_for_user_using_pattern},
-  state::{all_resources_cache, db_client},
+  state::all_resources_cache,
 };
 
 use super::{
   query::get_all_tags,
-  update::{init_execution_update, update_update},
+  update::{
+    close_failed_update, init_execution_update, update_update,
+  },
 };
 
 pub async fn execute_procedure(
@@ -337,16 +338,7 @@ async fn handle_resolve_result(
   match res {
     Ok(res) => Ok(res),
     Err(e) => {
-      let mut update =
-        find_one_by_id(&db_client().updates, update_id)
-          .await
-          .context("Failed to query to db")?
-          .context("no update exists with given id")?;
-      update
-        .push_error_log("Execution error", format_serror(&e.into()));
-      update.finalize();
-      update_update(update.clone()).await?;
-      Ok(update)
+      close_failed_update(update_id, format_serror(&e.into())).await
     }
   }
 }

@@ -1,7 +1,7 @@
 //! Read a Stack's files out of Core's own clone of its repo.
 
 use std::{
-  collections::BTreeMap,
+  collections::{BTreeMap, BTreeSet},
   path::{Path, PathBuf},
 };
 
@@ -17,12 +17,16 @@ use komodo_client::entities::{
 
 use crate::{config::core_config, helpers::git_token};
 
+static NONE: BTreeSet<String> = BTreeSet::new();
+
 #[derive(Default)]
 pub struct RemoteStackContents {
   /// Text files under the run directory, relative paths with `/`.
   pub files: Vec<FileContents>,
   /// Binary or large files, hashed but not read into memory.
   pub blobs: Vec<quadlet::Blob>,
+  /// Paths among `files` and `blobs` with the executable bit.
+  pub executable: BTreeSet<String>,
   /// Files which could not be read, with the error as contents.
   pub errors: Vec<FileContents>,
   /// The quadlet units parsed from `files`.
@@ -37,14 +41,21 @@ pub struct RemoteStackContents {
 }
 
 impl RemoteStackContents {
-  /// Hash over the files, and the values of the secrets they use if
-  /// given. `None` if there is nothing to deploy.
+  /// Hash over the files, their executable bits if `modes`, and the
+  /// values of the secrets they use if given. `None` if there is nothing
+  /// to deploy.
   pub fn contents_hash(
     &self,
+    modes: bool,
     secret_hashes: &BTreeMap<String, String>,
   ) -> Option<String> {
     (self.errors.is_empty() && !self.files.is_empty()).then(|| {
-      quadlet::contents_hash(&self.files, &self.blobs, secret_hashes)
+      quadlet::contents_hash(
+        &self.files,
+        &self.blobs,
+        if modes { &self.executable } else { &NONE },
+        secret_hashes,
+      )
     })
   }
 }
@@ -161,6 +172,7 @@ async fn read_checkout(
   let quadlet::StackDir {
     files,
     blobs,
+    executable,
     errors,
     // The agent reports these when it deploys.
     skipped_links: _,
@@ -190,6 +202,7 @@ async fn read_checkout(
   RemoteStackContents {
     files,
     blobs,
+    executable,
     errors,
     units,
     hash,
