@@ -16,7 +16,9 @@
 #      ServerUnreachable alert when the agent stops, and the resolved alert
 #      when it comes back; an [[alerter]] in a ResourceSync file is created
 #      by RunSync, and a RunSync restricted to it deploys no other Stack
-#      in the file; WriteSyncFileContents can't write outside a files on
+#      in the file; a RunSync whose deploy errors on a missing secret
+#      succeeds, and that DeployStack's Update is closed as failed;
+#      WriteSyncFileContents can't write outside a files on
 #      host sync's directory through .., an absolute path or a symlink
 #  1d. a Stack's run_directory of / reads its repo root; .., .git and a
 #      symlink out of the repo are refused, and a commit that is an
@@ -217,6 +219,14 @@ UserNS=keep-id
 Exec=sleep infinity
 [Install]
 WantedBy=multi-user.target
+UNIT
+# For step 1c: a stack with a secret and no vault to read it from, so its
+# deploy errors.
+mkdir -p "$WORK/git/work/no-secret"
+cat > "$WORK/git/work/no-secret/no-secret.container" <<UNIT
+[Container]
+Image=docker.io/library/alpine:3.20
+Secret=[[E2E_MISSING]],type=env,target=MISSING
 UNIT
 # For step 1d: a committed symlink to a directory outside Core's clone.
 mkdir -p "$WORK/stack-outside" && echo "untouched" > "$WORK/stack-outside/sentinel"
@@ -450,6 +460,27 @@ elif cmd == "sync-restricted":
     if deploys: raise SystemExit("a restricted RunSync deployed outside its restriction: %s" % deploys)
     if "error" not in api("read", "GetStack", {"stack": "e2e-unpicked"}): raise SystemExit("the unpicked Stack was created")
     print("only e2e-picked synced")
+elif cmd == "sync-failed-deploy":
+    # A deploy that errors in a RunSync closes its own Update as failed. The
+    # RunSync still succeeds, with the failure in its log.
+    contents = '[[stack]]\nname = "e2e-no-secret"\ndeploy = true\n[stack.config]\nserver_id = "%s"\ngit_provider = "$BRIDGE_IP:$GIT_PORT"\ngit_https = false\nrepo = "e2e.git"\nbranch = "main"\nrun_directory = "no-secret"\nsecrets_collection = "e2e-none"\n' % SERVER
+    error = "Failed to resolve secrets from collection 'e2e-none'"
+    r = api("write", "CreateResourceSync", {"name": "e2e-failed-deploy", "config": {"file_contents": contents}})
+    if "error" in r: raise SystemExit("CreateResourceSync failed: %s" % r["error"])
+    u = execute("RunSync", {"sync": "e2e-failed-deploy"})
+    if not u["success"]: raise SystemExit("RunSync failed: %s" % [l["stderr"][-500:] for l in u["logs"]])
+    line = "".join(l["stdout"] for l in u["logs"] if l["stage"] == "Sync Deploy")
+    if "FAILURE" not in line or error not in line: raise SystemExit("the RunSync log does not show the failed deploy: %r" % line)
+    st_id = update_id(api("read", "GetStack", {"stack": "e2e-no-secret"}))
+    ups = api("read", "ListUpdates", {"query": {"target.type": "Stack", "target.id": st_id, "operation": "DeployStack"}})["updates"]
+    if len(ups) != 1: raise SystemExit("expected one DeployStack Update, got %r" % ups)
+    # The RunSync waited for the deploy, so its Update is already closed.
+    d = api("read", "GetUpdate", {"id": ups[0]["id"]})
+    errors = "".join(l["stderr"] for l in d["logs"] if not l["success"])
+    if d["status"] != "Complete" or d["success"] or error not in errors: raise SystemExit("the DeployStack Update is %s, success %s, errors %r" % (d["status"], d["success"], errors))
+    r = api("write", "DeleteStack", {"id": st_id})
+    if "error" in r: raise SystemExit("DeleteStack failed: %s" % r["error"])
+    print("RunSync succeeded, DeployStack Complete and failed")
 elif cmd == "sync-paths":
     # A files on host sync may only write inside its own directory.
     root, outside = "$WORK/syncs/e2e-host-sync", "$WORK/sync-outside"
@@ -489,7 +520,8 @@ elif cmd == "stack-paths":
         if "error" in r: raise SystemExit("DeleteStack %s failed: %s" % (config, r["error"]))
         return i
     files = lambda i: [f["path"] for f in i.get("remote_contents") or []]
-    root = info("e2e-path-root", run_directory="/")
+    # The root holds step 1c's secret, which needs a collection to be named.
+    root = info("e2e-path-root", run_directory="/", secrets_collection="e2e-none")
     if "$STACK/web.container" not in files(root) or root.get("remote_errors"):
         raise SystemExit("run_directory / did not read the repo root: %s %s" % (files(root)[:20], root.get("remote_errors")))
     for d in ["..", "../../../..", ".git", "outside"]:
@@ -601,6 +633,8 @@ SYNCED=$($API sync-alerter 2>&1) || fail "$SYNCED"
 echo "synced alerter: $SYNCED"
 SYNC_RESTRICTED=$($API sync-restricted 2>&1) || fail "$SYNC_RESTRICTED"
 echo "restricted sync: $SYNC_RESTRICTED"
+SYNC_FAILED=$($API sync-failed-deploy 2>&1) || fail "$SYNC_FAILED"
+echo "sync with a failed deploy: $SYNC_FAILED"
 SYNC_PATHS=$($API sync-paths 2>&1) || fail "$SYNC_PATHS"
 echo "sync paths: $SYNC_PATHS"
 STACK_PATHS=$($API stack-paths 2>&1) || fail "$STACK_PATHS"
