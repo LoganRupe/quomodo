@@ -38,6 +38,10 @@
 #      restarts its container, and nothing else
 #   8. a changed binary file in the build context does the same
 #   9. a changed file the build's .containerignore excludes does not rebuild
+#  9e. a commit that only runs chmod +x on a mounted file and a build context
+#      file restarts the units reading them and nothing else, then nothing
+#      again; a state file from an agent that didn't record modes restarts
+#      nothing for the files already executable
 #  9c. DeployStack with no_cache rebuilds the .build through a drop-in it
 #      removes after, shows a Rebuild Images stage with the old and new
 #      image IDs, and restarts the container once; a reproducible build
@@ -768,6 +772,28 @@ $API DeployStackIfChanged
 [ "$(hexec podman inspect -f '{{.Id}}' e2e-app)" = "$APP_ID_BEFORE" ] || fail "app was rebuilt for an ignored file"
 hexec podman exec e2e-app test ! -e /app/README.md || fail "README.md is in the image despite .containerignore"
 echo "app untouched"
+
+log "9e. a commit that only changes executable bits restarts the units reading the files"
+ids() { hexec podman inspect -f '{{.Id}}' "$@"; }
+WEB_ID_BEFORE=$(ids e2e-web); APP_ID_BEFORE=$(ids e2e-app); WORKER_ID_BEFORE=$(ids e2e-worker)
+hexec podman exec e2e-app test ! -x /app/version || fail "version is executable already"
+chmod +x "$WORK/git/work/$STACK/motd.txt" "$WORK/git/work/$STACK/app/version"
+publish "v7b chmod"
+$API DeployStackIfChanged
+[ "$(ids e2e-web)" != "$WEB_ID_BEFORE" ] || fail "web was not restarted after its motd became executable"
+[ "$(ids e2e-app)" != "$APP_ID_BEFORE" ] || fail "app was not rebuilt after a context file became executable"
+[ "$(ids e2e-worker)" = "$WORKER_ID_BEFORE" ] || fail "worker was recreated by a mode change it does not read"
+hexec podman exec e2e-web test -x /motd.txt || fail "motd is not executable in web"
+hexec podman exec e2e-app test -x /app/version || fail "version is not executable in the image"
+$API DeployStackIfChanged | grep -q '"noop": true' || fail "Core and the agent disagree about executable bits"
+# As after an upgrade: the saved state says nothing about modes.
+STATE=$(hexec find / -xdev -path "*/state/$STACK.json" | head -1)
+hexec cat "$STATE" | python3 -c 'import json, sys; s = json.load(sys.stdin); del s["executable"]; print(json.dumps(s))' > "$WORK/old-state.json"
+docker exec -i "$HOST_NAME" tee "$STATE" < "$WORK/old-state.json" >/dev/null
+WEB_ID_BEFORE=$(ids e2e-web); APP_ID_BEFORE=$(ids e2e-app)
+$API DeployStack
+[ "$(ids e2e-web) $(ids e2e-app)" = "$WEB_ID_BEFORE $APP_ID_BEFORE" ] || fail "a state file without modes restarted units"
+echo "web and app restarted once, worker untouched"
 
 log "9c. no_cache rebuilds a .build from scratch and restarts its container only if the image changed"
 # A step that differs every build, so a rebuild without cache makes a new image.

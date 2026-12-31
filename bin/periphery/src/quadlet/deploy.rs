@@ -83,7 +83,8 @@ const ONE_SHOT: &str = "one-shot, not started: the new file applies from its nex
 /// - a changed `.network` / `.volume` / `.image` / `.build` restarts every
 ///   unit referencing it, plus its own service.
 /// - a changed `.container` / `.kube` restarts only itself.
-/// - a changed or removed non-unit file restarts the units that read it:
+/// - a changed or removed non-unit file, or one that gained or lost its
+///   executable bit, restarts the units that read it:
 ///   bind-mount sources, and `.build` contexts minus what the build's
 ///   `.containerignore` / `.dockerignore` leaves out (a rebuild restarts
 ///   the image's dependents).
@@ -198,9 +199,17 @@ fn plan_changes(
   }
 
   // Changed or removed non-unit files restart the units that read them.
+  // Gaining or losing the executable bit is a change too.
+  let mode_changed = |path: &String| {
+    previous.executable.as_ref().is_some_and(|executable| {
+      executable.contains(path) != prepared.executable.contains(path)
+    })
+  };
   let changed_files = new_hashes
     .iter()
-    .filter(|(path, hash)| previous.files.get(*path) != Some(*hash))
+    .filter(|(path, hash)| {
+      previous.files.get(*path) != Some(*hash) || mode_changed(path)
+    })
     .map(|(path, _)| path.as_str())
     .chain(
       previous
@@ -564,6 +573,7 @@ pub async fn write_files(
 
   let mut hashes = BTreeMap::new();
   let mut written = Vec::new();
+  let mut modes = Vec::new();
   for (rel, contents) in &prepared.write {
     let path = target_path(target, rel).await?;
     let current = tokio::fs::read_to_string(&path).await.ok();
@@ -577,7 +587,9 @@ pub async fn write_files(
       })?;
       written.push(rel.clone());
     }
-    copy_mode(&source.join(rel), &path).await?;
+    if copy_mode(&source.join(rel), &path).await? {
+      modes.push(rel.clone());
+    }
     hashes.insert(rel.clone(), sha256_hex(contents));
   }
   for (rel, sha256) in &prepared.blobs {
@@ -597,18 +609,24 @@ pub async fn write_files(
       })?;
       written.push(rel.clone());
     }
-    copy_mode(&source.join(rel), &path).await?;
+    if copy_mode(&source.join(rel), &path).await? {
+      modes.push(rel.clone());
+    }
     hashes.insert(rel.clone(), sha256.clone());
   }
+  modes.retain(|rel| !written.contains(rel));
 
   let mut msg = format!("Target directory: {}", target.display());
   if !written.is_empty() {
     msg.push_str(&format!("\nWritten: {}", written.join(", ")));
   }
+  if !modes.is_empty() {
+    msg.push_str(&format!("\nMode changed: {}", modes.join(", ")));
+  }
   if !removed.is_empty() {
     msg.push_str(&format!("\nRemoved: {}", removed.join(", ")));
   }
-  if written.is_empty() && removed.is_empty() {
+  if written.is_empty() && modes.is_empty() && removed.is_empty() {
     msg.push_str("\nNo file changes");
   }
   logs.push(Log::simple("Write Stack Files", msg));
@@ -639,10 +657,10 @@ fn tmp_path(path: &Path) -> PathBuf {
   ))
 }
 
-/// Give `to` the permission bits of `from`, if they differ.
-async fn copy_mode(from: &Path, to: &Path) -> anyhow::Result<()> {
+/// Give `to` the permission bits of `from`. Returns whether they differed.
+async fn copy_mode(from: &Path, to: &Path) -> anyhow::Result<bool> {
   let Ok(from_meta) = tokio::fs::metadata(from).await else {
-    return Ok(());
+    return Ok(false);
   };
   let mode = from_meta.permissions().mode() & 0o7777;
   let current = tokio::fs::metadata(to)
@@ -659,7 +677,7 @@ async fn copy_mode(from: &Path, to: &Path) -> anyhow::Result<()> {
     .await
     .with_context(|| format!("Failed to chmod {}", to.display()))?;
   }
-  Ok(())
+  Ok(current != mode)
 }
 
 /// Create / replace the stack's podman secrets. Values never touch the log.
@@ -1187,6 +1205,7 @@ pub fn next_state(
 ) -> StackState {
   StackState {
     files,
+    executable: Some(prepared.executable.clone()),
     secrets: prepared.secret_hashes.clone(),
     units: prepared
       .units
@@ -1821,6 +1840,49 @@ mod tests {
     assert_eq!(plan.restart, vec!["caddy.service"]);
   }
 
+  #[test]
+  fn changed_executable_bit_restarts_readers() {
+    let mut p = prepared(
+      &[
+        (
+          "web.container",
+          "[Container]\nImage=nginx\nVolume=./run.sh:/run.sh:ro\n",
+        ),
+        (
+          "app.build",
+          "[Build]\nImageTag=localhost/app\nSetWorkingDirectory=app\n",
+        ),
+        ("app.container", "[Container]\nImage=app.build\n"),
+        ("solo.container", SOLO),
+        ("run.sh", "#!/bin/sh\n"),
+      ],
+      &[],
+    );
+    p.blobs.insert("app/tool.bin".into(), "h1".into());
+    let mut restarts = |old: Option<&[&str]>, new: &[&str]| {
+      let set = |paths: &[&str]| {
+        paths.iter().map(|p| p.to_string()).collect()
+      };
+      let mut s = state(&p);
+      s.executable = old.map(set);
+      p.executable = set(new);
+      plan(&p, Some(&s), &[], false).restart
+    };
+    let web = ["web.service"];
+    assert_eq!(restarts(Some(&[]), &["run.sh"]), web);
+    assert_eq!(restarts(Some(&["run.sh"]), &[]), web);
+    assert_eq!(
+      restarts(Some(&[]), &["app/tool.bin"]),
+      ["app-build.service", "app.service"]
+    );
+    let none: [&str; 0] = [];
+    assert_eq!(restarts(Some(&["run.sh"]), &["run.sh"]), none);
+    // systemd reads a unit file whatever its mode.
+    assert_eq!(restarts(Some(&[]), &["solo.container"]), none);
+    // Unknown, not "nothing was executable".
+    assert_eq!(restarts(None, &["run.sh"]), none);
+  }
+
   #[tokio::test]
   async fn write_files_copies_blobs_keeps_modes_and_removes_stale() {
     let root = std::env::temp_dir()
@@ -1872,6 +1934,20 @@ mod tests {
     write_files(&target, &source, &p, &mut logs).await.unwrap();
     assert!(
       logs[0].stdout.contains("No file changes"),
+      "{}",
+      logs[0].stdout
+    );
+
+    // A mode change alone is applied and logged.
+    std::fs::set_permissions(
+      source.join("entrypoint.sh"),
+      std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    let mut logs = Vec::new();
+    write_files(&target, &source, &p, &mut logs).await.unwrap();
+    assert!(
+      logs[0].stdout.ends_with("\nMode changed: entrypoint.sh"),
       "{}",
       logs[0].stdout
     );

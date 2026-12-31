@@ -4,7 +4,7 @@
 //! Used by Core (to know which secrets a stack needs, and to list its
 //! units) and by the agent (to prepare the files it installs).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use komodo_client::entities::{FileContents, stack::QuadletUnit};
 use sha2::{Digest, Sha256};
@@ -49,11 +49,12 @@ pub fn sha256_hex(input: &str) -> String {
 
 /// Hash over the raw stack files, the blob hashes and the hashes of the
 /// resolved secret values. Core stores this as `deployed_contents_hash`;
-/// the agent computes the same. A stack without blobs hashes exactly as it
-/// did before blobs existed.
+/// the agent computes the same. A stack without blobs or executable files
+/// hashes exactly as it did before each was counted.
 pub fn contents_hash(
   files: &[FileContents],
   blobs: &[Blob],
+  executable: &BTreeSet<String>,
   secret_hashes: &BTreeMap<String, String>,
 ) -> String {
   let mut files = files.iter().collect::<Vec<_>>();
@@ -72,6 +73,11 @@ pub fn contents_hash(
     hasher.update(blob.path.as_bytes());
     hasher.update([0]);
     hasher.update(blob.sha256.as_bytes());
+    hasher.update([0]);
+  }
+  for path in executable {
+    hasher.update(b"executable:");
+    hasher.update(path.as_bytes());
     hasher.update([0]);
   }
   for (name, hash) in secret_hashes {
@@ -95,4 +101,38 @@ pub fn parse_units(files: &[FileContents]) -> Vec<ParsedUnit> {
 
 pub fn units_only(units: &[ParsedUnit]) -> Vec<QuadletUnit> {
   units.iter().map(|u| u.unit.clone()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn only_executable_files_change_the_hash() {
+    let files = [FileContents {
+      path: "run.sh".into(),
+      contents: "#!/bin/sh\n".into(),
+    }];
+    let blobs = [Blob {
+      path: "logo.png".into(),
+      sha256: "ab".into(),
+    }];
+    let secrets = BTreeMap::from([("s_PW".into(), "h1".into())]);
+    let hash = |executable: &[&str]| {
+      let executable =
+        executable.iter().map(|p| p.to_string()).collect();
+      contents_hash(&files, &blobs, &executable, &secrets)
+    };
+    // What 0.8.10 made of the same files. Changing it redeploys every
+    // Stack once.
+    assert_eq!(
+      hash(&[]),
+      sha256_hex(
+        "run.sh\0#!/bin/sh\n\0blob:logo.png\0ab\0s_PW\0h1\0"
+      )
+    );
+    assert_ne!(hash(&["run.sh"]), hash(&[]));
+    assert_ne!(hash(&["logo.png"]), hash(&[]));
+    assert_ne!(hash(&["logo.png"]), hash(&["run.sh"]));
+  }
 }

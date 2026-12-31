@@ -3,8 +3,10 @@
 //! must classify files the same way, or their contents hashes disagree.
 
 use std::{
+  collections::BTreeSet,
   fs::File,
   io::{self, Read as _},
+  os::unix::fs::PermissionsExt,
   path::{Component, Path, PathBuf},
 };
 
@@ -39,6 +41,9 @@ pub struct StackDir {
   pub files: Vec<FileContents>,
   /// Every other regular file, sorted by path.
   pub blobs: Vec<Blob>,
+  /// Paths among `files` and `blobs` with the owner's executable bit,
+  /// the only mode bit git tracks.
+  pub executable: BTreeSet<String>,
   /// Files and directories which could not be read, with the error
   /// as contents.
   pub errors: Vec<FileContents>,
@@ -208,6 +213,11 @@ fn read_dir(
         dirs.push(path);
         continue;
       }
+      if std::fs::metadata(&path)
+        .is_ok_and(|m| m.permissions().mode() & 0o100 != 0)
+      {
+        out.executable.insert(rel_path.clone());
+      }
       match read_file(&path) {
         Ok(Read::Text(contents)) => {
           count(contents.len())?;
@@ -289,6 +299,39 @@ pub(crate) fn test_dir(name: &str) -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn reads_the_owners_executable_bit() {
+    let dir = test_dir("executable");
+    for (name, contents, mode) in [
+      ("run.sh", &b"#!/bin/sh\n"[..], 0o755),
+      ("tool.bin", &[0xff, 0xfe][..], 0o700),
+      ("plain.txt", &b"text"[..], 0o644),
+      ("group.txt", &b"text"[..], 0o654),
+    ] {
+      let path = dir.join(name);
+      std::fs::write(&path, contents).unwrap();
+      std::fs::set_permissions(
+        &path,
+        std::fs::Permissions::from_mode(mode),
+      )
+      .unwrap();
+    }
+    // A link counts as the file it leads to.
+    std::os::unix::fs::symlink("run.sh", dir.join("link.sh"))
+      .unwrap();
+    std::os::unix::fs::symlink("plain.txt", dir.join("link.txt"))
+      .unwrap();
+    assert_eq!(
+      read_stack_dir(&dir, &dir)
+        .unwrap()
+        .executable
+        .iter()
+        .collect::<Vec<_>>(),
+      ["link.sh", "run.sh", "tool.bin"]
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+  }
 
   #[test]
   fn splits_text_and_blobs() {

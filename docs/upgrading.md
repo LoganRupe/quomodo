@@ -1,5 +1,18 @@
 # Upgrading
 
+## 0.8.10 to 0.8.11
+
+A commit that only changes a file's executable bit (`chmod +x`) now deploys,
+and restarts the units that read the file.
+
+- **Stacks with an executable file redeploy once.** `DeployStackIfChanged`
+  deploys each of them the first time it runs after both Core and the agent
+  are upgraded. That deploy restarts nothing unless something else changed.
+  Pre and post deploy commands run, and `auto_pull` pulls. Other Stacks are
+  untouched.
+- **Upgrade the agents too.** With an older agent Core ignores executable
+  bits, as before.
+
 ## 0.7.x to 0.8.0
 
 0.8.0 adds container CPU and memory per pod, Stack and agent (see
