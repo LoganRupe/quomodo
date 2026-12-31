@@ -1,6 +1,9 @@
 # Upgrading
 
-## 0.8.10 to 0.8.11
+## 0.8.10 to 0.9.0
+
+0.9.0 adds [signed deploys](signed-deploys.md), an agent setting that is off
+by default. A host without it deploys as before.
 
 A commit that only changes a file's executable bit (`chmod +x`) now deploys,
 and restarts the units that read the file.
