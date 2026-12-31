@@ -109,6 +109,9 @@ pub struct ServerInfo {
   /// Empty for a root agent.
   #[serde(default)]
   pub rootless_user: String,
+  /// Whether the agent last reported that it only takes signed deploys.
+  #[serde(default)]
+  pub signed_deploys: bool,
 }
 
 #[typeshare(serialized_as = "Partial<ServerConfig>")]
@@ -434,6 +437,9 @@ pub struct PeripheryInformation {
   /// The user the agent runs as.
   #[serde(default)]
   pub user: String,
+  /// Whether the agent only deploys commits signed for its host.
+  #[serde(default)]
+  pub signed_deploys: bool,
 }
 
 /// Current pending actions on the server.

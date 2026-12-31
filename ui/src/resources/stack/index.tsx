@@ -9,7 +9,7 @@ import {
 } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { Types } from "komodo_client";
-import { hexColorByIntention, StatusBadge } from "mogh_ui";
+import { CopyText, hexColorByIntention, StatusBadge } from "mogh_ui";
 import { RequiredResourceComponents } from "@/resources";
 import StackTable from "./table";
 import StackTabs from "./tabs";
@@ -30,6 +30,7 @@ import {
   HoverCard,
   List,
   Loader,
+  Stack,
   Text,
   Tooltip,
 } from "@mantine/core";
@@ -79,6 +80,45 @@ export function StackSource({
       </Group>
     );
   }
+}
+
+/** On a host that only takes signed deploys, while the latest files have no
+ * signature yet. Nothing is wrong, so it is not red. */
+function AwaitingSignature({ id }: { id: string }) {
+  const sign = useStack(id)?.info.awaiting_signature;
+  if (!sign) return null;
+  return (
+    // The divider border is added to the outer box, like Hash.
+    <Box>
+      <HoverCard position="bottom-start">
+        <HoverCard.Target>
+          <Box
+            px="sm"
+            py="0.2rem"
+            bdrs="sm"
+            style={{
+              borderColor: "var(--mantine-color-yellow-7)",
+              borderStyle: "solid",
+              borderWidth: "1px",
+              cursor: "pointer",
+              whiteSpace: "nowrap",
+            }}
+          >
+            awaiting signature
+          </Box>
+        </HoverCard.Target>
+        <HoverCard.Dropdown>
+          <Stack gap="xs">
+            <Text>
+              This host only deploys signed commits, and the latest files are
+              not signed. Sign them in a clone of the repo:
+            </Text>
+            <CopyText content={`quomodo-sign ${sign}`} w="auto" />
+          </Stack>
+        </HoverCard.Dropdown>
+      </HoverCard>
+    </Box>
+  );
 }
 
 export const StackComponents: RequiredResourceComponents<
@@ -188,10 +228,13 @@ export const StackComponents: RequiredResourceComponents<
   State: ({ id }) => {
     const info = useStack(id)?.info;
     return (
-      <StatusBadge
-        text={info?.state}
-        intent={stackStateIntention(info?.state)}
-      />
+      <Group gap="xs" wrap="nowrap">
+        <StatusBadge
+          text={info?.state}
+          intent={stackStateIntention(info?.state)}
+        />
+        <AwaitingSignature id={id} />
+      </Group>
     );
   },
   Info: {
@@ -268,6 +311,7 @@ export const StackComponents: RequiredResourceComponents<
         </Box>
       );
     },
+    Signature: AwaitingSignature,
     Usage: ({ id }) => {
       const show = useDashboardPreferences().preferences.showStackPageStats;
       const usage = useStack(id)?.info.usage;

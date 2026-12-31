@@ -35,7 +35,7 @@ mod tag;
 mod user;
 mod user_group;
 
-pub use stack::refresh_stack_cache;
+pub use stack::{Refreshed, refresh_stack_cache};
 
 pub struct WriteArgs {
   pub user: User,

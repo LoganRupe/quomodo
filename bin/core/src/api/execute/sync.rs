@@ -17,8 +17,9 @@ use komodo_client::{
     procedure::Procedure,
     repo::Repo,
     server::Server,
-    stack::Stack,
+    stack::{PartialStackConfig, Stack},
     sync::ResourceSync,
+    toml::ResourceToml,
     update::{Log, Update},
     user::sync_user,
   },
@@ -26,12 +27,13 @@ use komodo_client::{
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::write::WriteArgs,
+  api::write::{WriteArgs, refresh_stack_cache},
   helpers::{
     all_resources::AllResourcesById, query::get_id_to_tags,
     update::update_update,
   },
   permission::get_check_permissions,
+  stack::signed::takes_only_signed,
   state::{action_states, db_client},
   sync::{
     ResourceSyncTrait,
@@ -165,7 +167,7 @@ impl Resolve<ExecuteArgs> for RunSync {
         .collect::<Vec<_>>()
     });
 
-    let stacks_by_name = all_resources
+    let mut stacks_by_name = all_resources
       .stacks
       .values()
       .filter(|stack| {
@@ -204,7 +206,9 @@ impl Resolve<ExecuteArgs> for RunSync {
       .cloned()
       .collect::<Vec<_>>();
 
-    let deploy_cache = build_deploy_cache(SyncDeployParams {
+    let signatures =
+      check_signatures(&toml_stacks, &mut stacks_by_name).await;
+    let mut deploy_cache = build_deploy_cache(SyncDeployParams {
       stacks: &toml_stacks,
       stack_map: &stacks_by_name,
     })
@@ -258,6 +262,14 @@ impl Resolve<ExecuteArgs> for RunSync {
     } else {
       Default::default()
     };
+
+    // What a host's signed deploys policy goes by.
+    let config_changes = !(server_deltas.no_changes()
+      && repo_deltas.no_changes()
+      && stack_deltas.no_changes());
+    if !config_changes {
+      update.logs.extend(signatures.unwrap_or_default());
+    }
 
     // New resource types need to be added here manually.
     if deploy_cache.is_empty()
@@ -344,6 +356,19 @@ impl Resolve<ExecuteArgs> for RunSync {
       Procedure::execute_sync_updates(procedure_deltas).await,
     );
 
+    // The hosts judge a signature by the config as it is now.
+    if config_changes
+      && let Some(logs) =
+        check_signatures(&toml_stacks, &mut stacks_by_name).await
+    {
+      update.logs.extend(logs);
+      deploy_cache = build_deploy_cache(SyncDeployParams {
+        stacks: &toml_stacks,
+        stack_map: &stacks_by_name,
+      })
+      .await?;
+    }
+
     // Execute the deploy cache
     deploy_from_cache(deploy_cache, &mut update.logs).await;
 
@@ -404,4 +429,62 @@ fn maybe_extend(logs: &mut Vec<Log>, log: Option<Log>) {
   if let Some(log) = log {
     logs.push(log);
   }
+}
+
+/// Refresh each Stack to deploy whose host only takes signed deploys, or did.
+/// Signing is the last step before a deploy, so don't go by what the last
+/// refresh saw. Returns an error log for each signature a host refuses, and
+/// `None` if there is no such Stack.
+async fn check_signatures(
+  toml_stacks: &[ResourceToml<PartialStackConfig>],
+  stacks_by_name: &mut HashMap<String, Stack>,
+) -> Option<Vec<Log>> {
+  let mut logs = None;
+  for toml in toml_stacks.iter().filter(|stack| stack.deploy) {
+    let known = stacks_by_name.get_mut(&toml.name);
+    match check_signature(&toml.name, known).await {
+      Ok(false) => {}
+      Ok(true) => {
+        logs.get_or_insert_with(Vec::new);
+      }
+      Err(e) => logs.get_or_insert_with(Vec::new).push(Log::error(
+        &format!("Check the signature of Stack {}", toml.name),
+        format_serror(&e.into()),
+      )),
+    }
+  }
+  logs
+}
+
+/// Whether the Stack was refreshed. `known` gets what that stored.
+async fn check_signature(
+  name: &str,
+  known: Option<&mut Stack>,
+) -> anyhow::Result<bool> {
+  let Some(stack) = db_client()
+    .stacks
+    .find_one(doc! { "name": name })
+    .await
+    .context("Failed to query db for the Stack")?
+  else {
+    // The sync has yet to create it.
+    return Ok(false);
+  };
+  let waits = |stack: &Stack| {
+    stack.info.awaiting_signature.is_some()
+      || stack.info.signed_hash.is_some()
+  };
+  if !waits(&stack)
+    && !known.as_deref().is_some_and(waits)
+    && !takes_only_signed(&stack).await
+  {
+    return Ok(false);
+  }
+  let refreshed = refresh_stack_cache(&stack).await;
+  // Not its config: what the sync changes there decides a deploy too.
+  if let Some(known) = known {
+    known.info = crate::resource::get::<Stack>(&stack.id).await?.info;
+  }
+  refreshed?.signed.transpose()?;
+  Ok(true)
 }

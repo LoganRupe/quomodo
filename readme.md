@@ -81,6 +81,8 @@ There is no migration from Komodo: stacks have to be rewritten as quadlets.
 - [Stacks](docs/stacks.md): files, secrets, what a deploy
   restarts, user namespaces
 - [Secrets](docs/secrets.md): providers and the vault service account
+- [Signed deploys](docs/signed-deploys.md): hosts that only deploy what you
+  signed with your own key
 - [Alerters](docs/alerters.md): where alerts go, and keeping webhook tokens
   out of the database
 - [Releasing](docs/releasing.md): tags, images, binaries

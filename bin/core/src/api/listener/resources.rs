@@ -22,6 +22,7 @@ use crate::{
   },
   helpers::update::init_execution_update,
   resource,
+  stack::signed::{get_signed_commit, takes_only_signed},
 };
 
 use super::{ANY_BRANCH, ListenerLockCache, coalesce::Coalescer};
@@ -274,7 +275,24 @@ pub async fn handle_stack_webhook_inner<
       .branch
   };
 
-  if !B::branch_matches(&body, &branch)? {
+  // On a Server that only takes signed deploys, the signature its agent
+  // goes by for this Stack is what lets it deploy.
+  let signs_this = match B::extract_ref(&body)? {
+    Some(pushed)
+      if pushed.starts_with("refs/tags/quomodo/")
+        && pushed.contains(&format!("/{}/", stack.name))
+        && !B::is_deletion(&body)?
+        && takes_only_signed(&stack).await =>
+    {
+      get_signed_commit(&stack)
+        .await
+        .context("Failed to check a pushed signature")?
+        .tag
+        .is_some_and(|tag| pushed == format!("refs/tags/{tag}"))
+    }
+    _ => false,
+  };
+  if !signs_this && !B::branch_matches(&body, &branch)? {
     return Ok(());
   }
 
@@ -570,6 +588,29 @@ mod tests {
     );
     assert!(B::branch_matches(push, "main").unwrap());
     assert!(!B::branch_matches(push, "other").unwrap());
+
+    // What quomodo-sign pushes is no push to a branch.
+    let signed =
+      r#"{"ref":"refs/tags/quomodo/web-01/app/20260101T000000Z"}"#;
+    assert!(
+      action_webhook_args::<B>(signed, "main").unwrap().is_none()
+    );
+    assert!(!B::branch_matches(signed, "main").unwrap());
+    assert_eq!(
+      B::extract_ref(signed).unwrap().unwrap(),
+      "refs/tags/quomodo/web-01/app/20260101T000000Z"
+    );
+    assert!(!B::is_deletion(signed).unwrap());
+    let deleted = r#"{"ref":"refs/tags/quomodo/web-01/app/20260101T000000Z","before":"1d","after":"0000000000000000000000000000000000000000"}"#;
+    assert!(B::is_deletion(deleted).unwrap());
+    // Nor is a branch named like one a signature.
+    let branch = r#"{"ref":"refs/heads/refs/tags/quomodo/web-01/app/20260101T000000Z"}"#;
+    assert!(
+      B::extract_ref(branch)
+        .unwrap()
+        .unwrap()
+        .starts_with("refs/heads/")
+    );
 
     for invalid in ["{", r#"{"ref":42}"#, r#"{"ref":[]}"#] {
       assert!(action_webhook_args::<B>(invalid, ANY_BRANCH).is_err());

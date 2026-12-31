@@ -79,5 +79,6 @@ async fn periphery_information(
     public_ip: host_public_ip().await.cloned(),
     rootless: scope.is_rootless(),
     user: scope.user().to_string(),
+    signed_deploys: config.signed_deploys.is_some(),
   }
 }

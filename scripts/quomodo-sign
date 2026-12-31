@@ -1,0 +1,693 @@
+#!/usr/bin/env python3
+"""Sign a deploy for a Quomodo host that only takes signed deploys.
+
+Run it in a clone of the Stack's repo. It fetches, shows what changed in the
+Stack's files since the last signed deploy, and once you agree signs a git
+tag with your SSH key and pushes it.
+
+  quomodo-sign web-01/app=stacks/app   the first time, with the run directory
+  quomodo-sign web-01/app              after that
+  quomodo-sign                         every Stack signed before that changed
+
+To go back to an older version, sign its commit again with --commit.
+
+The key is the one git signs with (user.signingkey), or --key. A deploy that
+another key signed only counts as the last one if that key is in
+~/.config/quomodo/signers, one public key per line.
+
+Needs git, Python 3.9 and OpenSSH 8.2. The ssh-keygen that comes with macOS
+can't use a security key. `brew install openssh` has one that can, and this
+finds it. See docs/signed-deploys.md.
+"""
+
+import argparse
+import base64
+import datetime
+import difflib
+import hashlib
+import os
+import platform
+import re
+import subprocess
+import sys
+import tempfile
+import unicodedata
+
+TIME_FORMAT = "%Y%m%dT%H%M%SZ"
+# As bin/periphery/src/signed/tag.rs: a host takes no tag dated further ahead.
+MAX_AHEAD = datetime.timedelta(hours=1)
+RUN_DIRECTORY = "Quomodo-Run-Directory: "
+FILES = "Quomodo-Files: "
+BEGIN = "-----BEGIN SSH SIGNATURE-----"
+NAME = re.compile(r"(?![.-])(?!.*\.\.)(?!.*(\.|\.lock)$)[A-Za-z0-9._-]+")
+# As lib/quadlet/src/read.rs: larger files are installed but not shown.
+MAX_TEXT_BYTES = 1024 * 1024
+# Where this keeps what it fetches, apart from your own tags and branches.
+# Under tags/ is what the remote has. known/<host>/<stack> is the last signed
+# deploy it had, which it can't take back.
+REFS = "refs/quomodo-sign"
+
+
+class Failure(Exception):
+    pass
+
+
+def run(args, stdin=b"", check=True):
+    done = subprocess.run(
+        args, input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    )
+    if check and done.returncode:
+        error = done.stderr.decode(errors="replace").strip()
+        raise Failure(f"{' '.join(args[:2])} failed: {error}")
+    return done.stdout if check else (done.returncode, done.stdout)
+
+
+def git(*args, stdin=b""):
+    return run(["git", "--no-replace-objects", *args], stdin)
+
+
+def git_config(key):
+    code, value = run(["git", "config", "--type=path", key], check=False)
+    return value.decode().strip() if code == 0 else ""
+
+
+# ------
+#  Keys
+# ------
+
+
+def find_ssh_keygen():
+    configured = git_config("gpg.ssh.program")
+    if configured:
+        return configured
+    if platform.system() == "Darwin":
+        for prefix in ("/opt/homebrew", "/usr/local"):
+            path = f"{prefix}/opt/openssh/bin/ssh-keygen"
+            if os.path.exists(path):
+                return path
+    return "ssh-keygen"
+
+
+class Keys:
+    """The key that signs, and those whose signatures count."""
+
+    def __init__(self, key):
+        self.program = find_ssh_keygen()
+        self.key = os.path.expanduser(key or git_config("user.signingkey"))
+        if not self.key:
+            raise Failure(
+                "no key to sign with. Give --key, or set git's user.signingkey"
+            )
+        public = self.key if self.key.endswith(".pub") else self.key + ".pub"
+        try:
+            with open(public, encoding="utf-8") as f:
+                own = f.read().strip()
+        except OSError as e:
+            raise Failure(f"the public key can't be read: {e}")
+        self.own = " ".join(own.split()[:2])
+        self.signers = [self.own]
+        config = os.environ.get("XDG_CONFIG_HOME") or "~/.config"
+        known = os.path.expanduser(os.path.join(config, "quomodo/signers"))
+        if os.path.exists(known):
+            with open(known, encoding="utf-8") as f:
+                lines = [line.strip() for line in f]
+            self.signers += [
+                " ".join(line.split()[:2])
+                for line in lines
+                if line and not line.startswith("#")
+            ]
+
+    def sign(self, payload):
+        sys.stdout.flush()
+        # ssh-keygen asks for the touch, and a PIN or passphrase, on the
+        # terminal.
+        done = subprocess.run(
+            [self.program, "-q", "-Y", "sign", "-n", "git", "-f", self.key],
+            input=payload,
+            stdout=subprocess.PIPE,
+        )
+        if done.returncode:
+            raise Failure(f"{self.program} did not sign")
+        if not self.verify(payload, done.stdout):
+            raise Failure(
+                "the host would refuse this signature. It was made without a "
+                "touch, or by another key than the .pub file's"
+            )
+        return done.stdout
+
+    def verify(self, payload, armored):
+        """Whether a known key made it, with a touch if it can ask for one."""
+        with tempfile.TemporaryDirectory() as tmp:
+            allowed = os.path.join(tmp, "allowed")
+            signature = os.path.join(tmp, "signature")
+            with open(signature, "wb") as f:
+                f.write(armored)
+            for signer in self.signers:
+                with open(allowed, "w", encoding="utf-8") as f:
+                    f.write(f"signer {signer}\n")
+                args = ["-Y", "verify", "-n", "git", "-I", "signer"]
+                args += ["-f", allowed, "-s", signature]
+                code, _ = run([self.program, *args], payload, check=False)
+                if code == 0:
+                    return not signer.startswith("sk-") or touched(armored)
+        return False
+
+
+def touched(armored):
+    """ssh-keygen accepts a security key's signature made without a touch. It
+    ends in a flags byte and a four byte counter."""
+    body = b"".join(armored.split(b"\n")[1:]).split(b"-")[0]
+    return bool(base64.b64decode(body)[-5] & 1)
+
+
+# ------
+#  Tags
+# ------
+
+
+class Target:
+    """A Stack on a host, and its last signed deploy."""
+
+    def __init__(self, name):
+        self.name = name
+        self.tag = None
+        self.commit = None
+        self.directory = None
+        # Its digest of the files, as a list: there may be none.
+        self.digests = []
+        # Whether the remote no longer has the last one.
+        self.gone = False
+        # Newer than the last one, and not signed by a known key.
+        self.unknown = []
+        # The last one signed here before, if its key is no longer known.
+        self.lost = None
+        # On the remote, and dated further ahead than a host accepts.
+        self.ahead = []
+
+
+def utc_now():
+    return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+
+
+def tag_time(tag):
+    return parse_time(tag.split("/")[3])
+
+
+def parse_time(time):
+    try:
+        parsed = datetime.datetime.strptime(time, TIME_FORMAT)
+    except ValueError:
+        return None
+    # strptime also takes single digits, which don't sort.
+    return parsed if parsed.strftime(TIME_FORMAT) == time else None
+
+
+def fetch_tags(remote):
+    git(
+        *("fetch", "-q", "--no-tags", "--prune", "--no-write-fetch-head"),
+        remote,
+        f"+refs/tags/quomodo/*:{REFS}/tags/quomodo/*",
+    )
+
+
+def fetch_commit(remote, commit):
+    """The commit to sign, as an object name. A branch of the remote is as it
+    is there now, not as it was when last fetched."""
+    of_remote = rf"(?:(?:refs/)?remotes/)?{re.escape(remote)}"
+    branch = re.fullmatch(rf"{of_remote}(?:/([^~^:]+))?([~^:].*)?", commit)
+    if branch:
+        name, rest = branch.groups()
+        source = "HEAD" if name in (None, "HEAD") else f"refs/heads/{name}"
+        git(
+            *("fetch", "-q", "--no-tags", "--no-write-fetch-head"),
+            *(remote, f"+{source}:{REFS}/branch"),
+        )
+        commit = f"{REFS}/branch{rest or ''}"
+    else:
+        # It may be on any branch.
+        git("fetch", "-q", "--no-tags", remote)
+    found = git(
+        "rev-parse", "--verify", "--end-of-options", f"{commit}^{{commit}}"
+    )
+    return found.decode().strip()
+
+
+def list_tags(where, name):
+    """The refs under `where` as (tag name, object) -> kind."""
+    refs = git(
+        "for-each-ref",
+        f"--format=%(objecttype) %(objectname) {name}",
+        f"{REFS}/{where}/",
+    )
+    tags = {}
+    # Not splitlines: a tag's name can hold other line separators.
+    for line in refs.decode(errors="replace").split("\n")[:-1]:
+        kind, sha, tag = line.split(" ", 2)
+        tags[tag, sha] = kind
+    return tags
+
+
+def read_targets(keys):
+    """The newest tag of each host and Stack that a known key signed."""
+    remote = list_tags("tags", "%(refname:lstrip=3)")
+    known = list_tags("known", "%(tag)")
+    targets = {}
+    for (tag, sha), kind in sorted({**known, **remote}.items(), reverse=True):
+        parts = tag.split("/")
+        if len(parts) != 4 or not parse_time(parts[3]):
+            continue
+        target = targets.setdefault(
+            "/".join(parts[1:3]), Target("/".join(parts[1:3]))
+        )
+        if (tag, sha) in remote and tag_time(tag) > utc_now() + MAX_AHEAD:
+            target.ahead.append(tag)
+        if target.commit:
+            continue
+        signed = read_tag(keys, tag, sha) if kind == "tag" else None
+        if signed:
+            target.tag = tag
+            target.commit, target.directory, target.digests = signed
+            target.gone = (tag, sha) not in remote
+            if not target.lost:
+                remember(target.name, sha)
+            continue
+        if (tag, sha) in remote:
+            target.unknown.append(tag)
+        if (tag, sha) in known:
+            target.lost = tag
+    return targets
+
+
+def remember(name, sha):
+    git("update-ref", f"{REFS}/known/{name}", sha)
+
+
+def read_tag(keys, tag, sha):
+    """The commit, run directory and digests a tag signs, if a known key
+    did."""
+    raw = git("cat-file", "tag", sha)
+    start = raw.rfind(f"\n{BEGIN}\n".encode())
+    if start < 0:
+        return None
+    payload, armored = raw[: start + 1], raw[start + 1 :]
+    if not keys.verify(payload, armored):
+        return None
+    head, _, message = payload.decode(errors="replace").partition("\n\n")
+    head = head.split("\n")
+    directories, digests = (
+        [
+            line[len(key) :]
+            for line in message.split("\n")
+            if line.startswith(key)
+        ]
+        for key in (RUN_DIRECTORY, FILES)
+    )
+    # A tag for something else, pushed under this name.
+    if head[1:3] != ["type commit", f"tag {tag}"] or len(directories) != 1:
+        return None
+    commit = head[0].split(" ")[1]
+    return commit, normal_directory(directories[0]), digests
+
+
+def normal_directory(path):
+    parts = [part for part in path.split("/") if part not in ("", ".")]
+    if ".." in parts or any(ord(c) < 32 for c in path):
+        raise Failure(f"run directory '{path}' must stay inside the repo")
+    return "/".join(parts) or "/"
+
+
+# -------
+#  Files
+# -------
+
+
+class Tree:
+    """The files a host installs from a commit, read from git's objects as
+    lib/quadlet/src/read.rs reads them from a checkout. A checkout here could
+    differ: macOS ignores case, and git may change line endings."""
+
+    def __init__(self, commit):
+        self.entries = {(): ("040000", "")}
+        self.children = {}
+        listing = git("ls-tree", "-r", "-t", "-z", "--full-tree", commit)
+        for line in listing.split(b"\0")[:-1]:
+            meta, _, name = line.partition(b"\t")
+            mode, _, sha = meta.decode().split(" ")
+            path = tuple(name.decode(errors="surrogateescape").split("/"))
+            # Git itself writes no such tree, and a host could check out
+            # another file than this shows.
+            above = self.entries.get(path[:-1], ("", ""))
+            if path in self.entries or above[0] != "040000":
+                raise Failure(
+                    f"the commit lists {show('/'.join(path))} in a way git "
+                    f"doesn't. Don't sign it, and find out who made it"
+                )
+            self.entries[path] = (mode, sha)
+            self.children.setdefault(path[:-1], []).append(path[-1])
+        # Nor an empty directory. A checkout leaves it out, and a link
+        # through it then leads nowhere.
+        for path in reversed(list(self.entries)[1:]):
+            if self.entries[path][0] == "040000" and not self.children.get(path):
+                del self.entries[path]
+                self.children[path[:-1]].remove(path[-1])
+
+    def resolve(self, path, links=0):
+        """Where a path leads through symlinks, or None if out of the repo or
+        nowhere, and how many links that takes on top of those that led to
+        the path. As walk_link in read.rs."""
+        todo = list(reversed(path))
+        done = ()
+        while todo:
+            part = todo.pop()
+            # A submodule is an empty directory.
+            if self.entries[done][0] not in ("040000", "160000"):
+                return None, links
+            if part in ("", "."):
+                continue
+            if part == "..":
+                if not done:
+                    return None, links
+                done = done[:-1]
+                continue
+            mode, sha = self.entries.get(done + (part,), (None, None))
+            if mode is None:
+                return None, links
+            if mode != "120000":
+                done += (part,)
+                continue
+            links += 1
+            target = git("cat-file", "blob", sha)
+            target = target.decode(errors="surrogateescape")
+            # A checkout ends the target there, and this would not.
+            if "\0" in target:
+                raise Failure(
+                    f"{show('/'.join(done + (part,)))}: the link holds a zero "
+                    f"byte. Don't sign it, and find out who made it"
+                )
+            # Linux gives up on a path after 40.
+            if links > 40 or target.startswith("/"):
+                return None, links
+            todo.extend(reversed(target.split("/")))
+        return done, links
+
+    def stack_files(self, directory):
+        """Each installed file as path -> (mode, object), and what is left
+        out."""
+        start, _ = self.resolve(directory.split("/"))
+        if start is None or self.entries[start][0] != "040000":
+            raise Failure(f"there is no directory '{directory}' in the commit")
+        files, skipped = {}, []
+        # What the file is called, where it is, the directories passed, and
+        # the links followed.
+        todo = [("", start, (start,), 0)]
+        while todo:
+            name, path, above, passed = todo.pop()
+            for child in self.children.get(path, []):
+                child_name = f"{name}/{child}" if name else child
+                try:
+                    child.encode()
+                except UnicodeEncodeError:
+                    raise Failure(
+                        f"{show(child_name)}: the name is not valid UTF-8"
+                    )
+                real, links = path + (child,), passed
+                mode, sha = self.entries[real]
+                if mode == "120000":
+                    real, links = self.resolve(real, passed)
+                    if real is None:
+                        skipped.append(f"{child_name}: its link leads nowhere in the repo")
+                        continue
+                    mode, sha = self.entries[real]
+                    if any(dir[: len(real)] == real for dir in above):
+                        skipped.append(f"{child_name}: a link to a directory holding it")
+                        continue
+                if mode == "040000":
+                    todo.append((child_name, real, above + (real,), links))
+                elif mode == "160000":
+                    skipped.append(f"{child_name}: a submodule")
+                else:
+                    files[child_name] = (mode, sha)
+        return files, sorted(skipped)
+
+
+def digest(files):
+    """What the host compares with the files it reads, so it installs none
+    that this didn't show. As digest in bin/periphery/src/signed/mod.rs."""
+    whole = hashlib.sha256()
+    for name, (mode, sha) in sorted(files.items()):
+        contents = hashlib.sha256(git("cat-file", "blob", sha)).hexdigest()
+        executable = "x" if mode == "100755" else "-"
+        whole.update(f"{contents} {executable} {name}\0".encode())
+    return whole.hexdigest()
+
+
+def last_signed(target):
+    """The files of the last signed deploy, to compare with. None of them if
+    this reads others than were signed: the signer was not shown these."""
+    if not target.commit:
+        return {}
+    try:
+        files, _ = Tree(target.commit).stack_files(target.directory)
+    except Failure:
+        files = None
+    if files is None or target.digests != [digest(files)]:
+        print(
+            f"{target.name}: other files were signed last than this reads "
+            f"from that commit, so it shows every file"
+        )
+        return {}
+    return files
+
+
+def show(text):
+    """Text as it is, with anything that could hide or reorder it spelled
+    out, such as <U+000D>. So is the start of text that already reads so."""
+    return "".join(
+        c
+        if (c in "\t " or unicodedata.category(c)[0] not in "CZ")
+        and not text.startswith("<U+", i)
+        else f"<U+{ord(c):04X}>"
+        for i, c in enumerate(text)
+    )
+
+
+def read_text(entry):
+    """A file's lines with their newlines, which the last one can lack, or
+    None and what to say about it instead."""
+    if entry is None:
+        return [], ""
+    data = git("cat-file", "blob", entry[1])
+    if len(data) <= MAX_TEXT_BYTES:
+        try:
+            lines = re.findall("[^\n]*\n|[^\n]+", data.decode())
+        except UnicodeDecodeError:
+            pass
+        else:
+            return lines, ""
+    digest = hashlib.sha256(data).hexdigest()
+    return None, f"{len(data)} bytes, sha256 {digest}"
+
+
+def paint(line):
+    colors = {"+": "32", "-": "31", "@": "36", "=": "1"}
+    color = colors.get(line[:1])
+    if not color or not sys.stdout.isatty():
+        return line
+    return f"\033[{color}m{line}\033[0m"
+
+
+def print_diff(old, new):
+    for name in sorted(set(old) | set(new)):
+        before, after = old.get(name), new.get(name)
+        if before == after:
+            continue
+        what = "changed" if before and after else "new" if after else "removed"
+        modes = [entry[0] == "100755" for entry in (before, after) if entry]
+        if modes == [True]:
+            what += ", executable"
+        elif len(set(modes)) == 2:
+            what += ", now executable" if modes[1] else ", no longer executable"
+        print(paint(f"=== {show(name)} ({what})"))
+        old_lines, old_note = read_text(before)
+        new_lines, new_note = read_text(after)
+        if old_note:
+            print(f"Was {old_note}, not shown")
+        if new_note:
+            print(f"Is {new_note}, not shown")
+        diff = difflib.unified_diff(old_lines or [], new_lines or [], n=3)
+        for line in list(diff)[2:]:
+            print(paint(line[0] + show(line[1:].removesuffix("\n"))))
+            if not line.endswith("\n"):
+                print("\\ No newline at end of file")
+        print()
+
+
+# ------
+#  Sign
+# ------
+
+
+def describe(commit):
+    line = git("log", "-1", "--format=%h %ad %an: %s", "--date=short", commit)
+    return show(line.decode(errors="replace").strip())
+
+
+def sign(keys, remote, target, commit, files):
+    clock = now = utc_now()
+    # The host goes by the newest, so move past the others. A minute allows
+    # for a clock that is a little off.
+    for tag in target.unknown[:1]:
+        last = tag_time(tag)
+        if last > clock + datetime.timedelta(minutes=1):
+            raise Failure(
+                f"{tag} is dated later than now, so the host would go by it. "
+                f"If it isn't yours, find out who pushed it. To delete it: "
+                f"git push {remote} :refs/tags/{tag}"
+            )
+        now = max(now, last + datetime.timedelta(seconds=1))
+    for tag in filter(None, (target.tag, target.lost)):
+        last = tag_time(tag)
+        # No host took one dated further ahead.
+        if last <= clock + MAX_AHEAD:
+            now = max(now, last + datetime.timedelta(seconds=1))
+    time = now.strftime(TIME_FORMAT)
+
+    changed = target.old != files
+    print()
+    print(paint(f"=== {target.name}: {target.directory}"))
+    if target.commit:
+        print(f"Last signed: {describe(target.commit)}")
+    else:
+        print("Nothing signed yet, so this shows every file.")
+    print(f"To sign:     {describe(commit)}\n")
+    print_diff(target.old, files)
+    if not changed:
+        print("No file differs.\n")
+    for line in target.skipped:
+        print(f"Not deployed: {show(line)}")
+    try:
+        answer = input(f"Deploy this to {target.name}? [y/N] ")
+    except EOFError:
+        answer = ""
+    if answer.strip().lower() not in ("y", "yes"):
+        print("Not signed.")
+        return False
+
+    host, stack = target.name.split("/")
+    name = f"quomodo/{target.name}/{time}"
+    tagger = git("var", "GIT_COMMITTER_IDENT").decode().strip()
+    payload = (
+        f"object {commit}\ntype commit\ntag {name}\ntagger {tagger}\n\n"
+        f"Deploy {stack} on {host}\n\n{RUN_DIRECTORY}{target.directory}\n"
+        f"{FILES}{digest(files)}\n"
+    ).encode()
+    tag = payload + keys.sign(payload)
+    sha = git("hash-object", "-t", "tag", "-w", "--stdin", stdin=tag)
+    sha = sha.decode().strip()
+    # One at a time: GitHub calls no webhook for a push of over three tags.
+    git("push", "-q", remote, f"{sha}:refs/tags/{name}")
+    remember(target.name, sha)
+    print(f"Signed and pushed {name}")
+    return True
+
+
+def parse_target(text, targets):
+    name, equals, directory = text.partition("=")
+    parts = name.split("/")
+    if len(parts) != 2 or not all(NAME.fullmatch(part) for part in parts):
+        raise Failure(f"'{text}' is not HOST/STACK or HOST/STACK=DIRECTORY")
+    target = targets.get(name) or Target(name)
+    target.old = last_signed(target)
+    if equals:
+        directory = normal_directory(directory)
+        if target.directory not in (None, directory):
+            print(f"{name}: the run directory was {target.directory}")
+        target.directory = directory
+    elif not target.directory:
+        raise Failure(
+            f"no key you know has signed {name} yet. Name its run directory "
+            f"too, as in the host's policy: {name}=stacks/app"
+        )
+    return target
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="quomodo-sign",
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("target", nargs="*", metavar="HOST/STACK[=DIRECTORY]")
+    parser.add_argument(
+        "--commit", help="what to sign. Default: the remote's default branch"
+    )
+    parser.add_argument("--remote", default="origin", help="default: origin")
+    parser.add_argument("--key", help="default: git's user.signingkey")
+    args = parser.parse_args()
+
+    if len({name.partition("=")[0] for name in args.target}) < len(args.target):
+        raise Failure("a Stack is named twice")
+
+    keys = Keys(args.key)
+    fetch_tags(args.remote)
+    commit = fetch_commit(args.remote, args.commit or args.remote)
+    targets = read_targets(keys)
+    for target in targets.values():
+        for tag in target.unknown:
+            print(f"Ignored {show(tag)}: not signed by a key you know")
+        if target.lost:
+            print(
+                f"You signed {target.lost} before, with a key you don't know "
+                f"now. What changed since then may not show, until you add "
+                f"the key to ~/.config/quomodo/signers"
+            )
+        if target.gone:
+            print(
+                f"{args.remote} no longer has {target.tag}, the last signed "
+                f"deploy of {target.name}. If you didn't delete it, find out "
+                f"who did. The host deploys nothing until you run:\n"
+                f"  quomodo-sign {target.name}\n"
+                f"If the Stack is gone for good, forget it with:\n"
+                f"  git update-ref -d {REFS}/known/{target.name}"
+            )
+
+    names = args.target or sorted(n for n in targets if targets[n].commit)
+    for name in names:
+        target = targets.get(name.partition("=")[0])
+        if target and target.ahead:
+            refs = " ".join(f":refs/tags/{tag}" for tag in target.ahead)
+            raise Failure(
+                f"{target.ahead[0]} is dated later than now, so the host "
+                f"refuses it, and goes by it all the same. A clock was wrong "
+                f"when it was signed, or someone else pushed it. Delete what "
+                f"is dated ahead, then sign again:\n  git push {args.remote} {refs}"
+            )
+
+    tree = Tree(commit)
+    signed = 0
+    todo = []
+    for name in names:
+        target = parse_target(name, targets)
+        try:
+            files, target.skipped = tree.stack_files(target.directory)
+        except Failure as e:
+            if args.target:
+                raise
+            print(f"Left out {name}: {e}")
+            continue
+        if args.target or files != target.old:
+            todo.append((target, files))
+    if not todo:
+        print("Nothing to sign: no Stack signed before has changed.")
+    for target, files in todo:
+        signed += sign(keys, args.remote, target, commit, files)
+    return 0 if signed == len(todo) else 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Failure as e:
+        sys.exit(f"quomodo-sign: {e}")
+    except KeyboardInterrupt:
+        sys.exit("\nquomodo-sign: stopped")

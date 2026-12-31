@@ -22,6 +22,8 @@ use crate::config::periphery_config;
 //  Formatting
 // ============
 
+/// The pattern comes after `--`: a term like `-re.` would otherwise search
+/// the host's files.
 pub fn format_log_grep(
   terms: &[String],
   combinator: SearchCombinator,
@@ -31,13 +33,13 @@ pub fn format_log_grep(
   match combinator {
     SearchCombinator::Or => {
       format!(
-        "grep{maybe_invert} -E {}",
+        "grep{maybe_invert} -E -- {}",
         escape(terms.join("|").into())
       )
     }
     SearchCombinator::And => {
       format!(
-        "grep{maybe_invert} -P {}",
+        "grep{maybe_invert} -P -- {}",
         escape(format!("^(?=.*{})", terms.join(")(?=.*")).into())
       )
     }
@@ -229,4 +231,19 @@ pub async fn resolve_host_public_ip() -> anyhow::Result<String> {
   .await
   .context("OpenDNS call for public IP timed out")
   .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn a_log_search_term_is_never_an_option() {
+    for combinator in [SearchCombinator::Or, SearchCombinator::And] {
+      let command =
+        format_log_grep(&["-re.".into()], combinator, true);
+      let (_, pattern) = command.split_once(" -- ").unwrap();
+      assert!(pattern.contains("-re."), "{command}");
+    }
+  }
 }

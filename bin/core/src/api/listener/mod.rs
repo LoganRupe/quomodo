@@ -42,7 +42,25 @@ trait VerifySecret {
 
 /// Implemented on the integration struct, eg [integrations::github::Github]
 trait ExtractBranch {
-  fn extract_branch(body: &str) -> anyhow::Result<Option<String>>;
+  /// The full name of what was pushed, eg. `refs/heads/main`.
+  fn extract_ref(body: &str) -> anyhow::Result<Option<String>>;
+  fn extract_branch(body: &str) -> anyhow::Result<Option<String>> {
+    Ok(
+      Self::extract_ref(body)?
+        .map(|pushed| pushed.replace("refs/heads/", "")),
+    )
+  }
+  /// Whether something was deleted. GitHub and GitLab send that as a push
+  /// to a commit of all zeros.
+  fn is_deletion(body: &str) -> anyhow::Result<bool> {
+    #[derive(serde::Deserialize)]
+    struct Body {
+      after: Option<String>,
+    }
+    let Body { after } = serde_json::from_str(body)
+      .context("Failed to parse request body")?;
+    Ok(after.is_some_and(|after| after.chars().all(|c| c == '0')))
+  }
   /// Whether the webhook body's branch matches `expected`.
   /// A mismatch is routine and only logged at debug; errors
   /// only when the branch cannot be extracted from the body.

@@ -13,11 +13,11 @@ use mogh_resolver::Resolve as _;
 use periphery_client::api::git::{CloneRepo, PullOrCloneRepo};
 pub use quadlet::{
   ParsedUnit, StackDir, contents_hash, parse_units,
-  read_installed_dir, read_stack_dir, resolve_run_directory,
-  secret_prefix, sha256_hex, unit, units_only,
+  read_installed_dir, read_signed_dir, read_stack_dir,
+  resolve_run_directory, secret_prefix, sha256_hex, unit, units_only,
 };
 
-use crate::{api::Args, config::periphery_config};
+use crate::{api::Args, config::periphery_config, signed::CoreRead};
 
 pub mod deploy;
 pub mod idmap;
@@ -39,7 +39,8 @@ pub fn path_name(stack: &str) -> String {
 }
 
 /// Pull or clone the stack repo (linked or inline).
-/// Returns the run directory holding the quadlet files.
+/// Returns the run directory holding the quadlet files, or `None` when the
+/// logs say why there is nothing to use.
 #[instrument(
   "PullOrCloneStack",
   skip_all,
@@ -52,9 +53,26 @@ pub async fn pull_or_clone_stack(
   stack: &Stack,
   repo: Option<&Repo>,
   git_token: Option<String>,
+  core_read: CoreRead<'_>,
   logs: &mut Vec<Log>,
   req_args: &Args,
-) -> anyhow::Result<PulledStack> {
+) -> anyhow::Result<Option<PulledStack>> {
+  if crate::signed::enabled() {
+    return Ok(
+      crate::signed::checkout_stack(
+        stack, repo, git_token, core_read, logs,
+      )
+      .await,
+    );
+  }
+
+  // Turned off since Core asked. This would deploy the branch as it is.
+  if let CoreRead::Commit(Some(_)) = core_read {
+    return Err(anyhow!(
+      "Core asked for the signed commit, and this host no longer goes by signatures. Deploy again"
+    ));
+  }
+
   if repo.is_none() && stack.config.repo.is_empty() {
     return Err(anyhow!(
       "Stack has no repo configured. Attach a linked Repo or set repo / branch."
@@ -139,12 +157,13 @@ pub async fn pull_or_clone_stack(
   let run_directory =
     resolve_run_directory(&root, &stack.config.run_directory)?;
 
-  Ok(PulledStack {
+  Ok(Some(PulledStack {
     repo_root: root,
     run_directory,
     commit_hash: res.res.commit_hash,
     commit_message: res.res.commit_message,
-  })
+    signed: None,
+  }))
 }
 
 pub struct PulledStack {
@@ -152,12 +171,18 @@ pub struct PulledStack {
   pub run_directory: PathBuf,
   pub commit_hash: Option<String>,
   pub commit_message: Option<String>,
+  /// Set for a signed checkout, and keeps it until the deploy is done.
+  pub signed: Option<crate::signed::Guard>,
 }
 
 /// Read the run directory off the async runtime. See `quadlet::read`.
 pub async fn read_stack_files(
   pulled: &PulledStack,
 ) -> anyhow::Result<StackDir> {
+  // Those that were checked, not read again.
+  if let Some(signed) = &pulled.signed {
+    return Ok(signed.files.clone());
+  }
   let repo_root = pulled.repo_root.clone();
   let run_directory = pulled.run_directory.clone();
   tokio::task::spawn_blocking(move || {

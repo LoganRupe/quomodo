@@ -46,6 +46,10 @@ pub struct DeployStack {
   /// stack's with `services` empty, else the ones the named units use.
   #[serde(default)]
   pub no_cache: bool,
+  /// The commit whose files Core read, from `GetSignedCommit`. An agent
+  /// with signed deploys on refuses to deploy unless it is the one signed.
+  #[serde(default)]
+  pub signed_commit: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -70,6 +74,29 @@ pub struct DeployStackResponse {
   pub commit_hash: Option<String>,
   /// The deployed commit message
   pub commit_message: Option<String>,
+}
+
+//
+
+/// Ask an agent with signed deploys on which commit it would deploy. An
+/// error when the newest signed tag is refused.
+#[derive(Serialize, Deserialize, Debug, Clone, Resolve)]
+#[response(SignedCommit)]
+#[error(anyhow::Error)]
+pub struct GetSignedCommit {
+  pub stack: Stack,
+  pub repo: Option<Repo>,
+  pub git_token: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SignedCommit {
+  /// The full hash, or None while nothing is signed for this Stack.
+  pub commit: Option<String>,
+  /// The tag that signs it, `quomodo/<host>/<stack>/<time>`.
+  pub tag: Option<String>,
+  /// What to give `quomodo-sign` to sign this Stack on this host.
+  pub sign: String,
 }
 
 //

@@ -164,6 +164,8 @@ pub struct Env {
   pub periphery_repo_dir: Option<PathBuf>,
   /// Override `quadlet_dir`
   pub periphery_quadlet_dir: Option<PathBuf>,
+  /// Override `signed_deploys`
+  pub periphery_signed_deploys: Option<PathBuf>,
   /// Override `stats_polling_rate`
   pub periphery_stats_polling_rate: Option<Timelength>,
 
@@ -284,6 +286,12 @@ pub struct PeripheryConfig {
   #[serde(default = "default_quadlet_dir")]
   pub quadlet_dir: PathBuf,
 
+  /// Only deploy commits signed for this host, by the signers in this
+  /// policy file. The file must belong to root. See
+  /// docs/signed-deploys.md. Off when not set.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub signed_deploys: Option<PathBuf>,
+
   /// The rate at which the system stats will be polled to update the cache.
   /// Options: https://docs.rs/komodo_client/latest/komodo_client/entities/enum.Timelength.html
   /// Default: `5-sec`
@@ -371,6 +379,7 @@ impl Default for PeripheryConfig {
       root_directory: default_root_directory(),
       repo_dir: None,
       quadlet_dir: default_quadlet_dir(),
+      signed_deploys: None,
       stats_polling_rate: default_stats_polling_rate(),
       logging: Default::default(),
       pretty_startup_config: Default::default(),
@@ -404,6 +413,7 @@ impl PeripheryConfig {
       root_directory: self.root_directory.clone(),
       repo_dir: self.repo_dir.clone(),
       quadlet_dir: self.quadlet_dir.clone(),
+      signed_deploys: self.signed_deploys.clone(),
       stats_polling_rate: self.stats_polling_rate,
       logging: self.logging.clone(),
       pretty_startup_config: self.pretty_startup_config,

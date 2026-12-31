@@ -240,10 +240,15 @@ pub fn refresh_server_cache(
       ""
     };
     if (host_name != server.info.host_name
-      || rootless_user != server.info.rootless_user)
-      && let Err(e) =
-        update_server_host_info(&server.id, host_name, rootless_user)
-          .await
+      || rootless_user != server.info.rootless_user
+      || periphery_info.signed_deploys != server.info.signed_deploys)
+      && let Err(e) = update_server_host_info(
+        &server.id,
+        host_name,
+        rootless_user,
+        periphery_info.signed_deploys,
+      )
+      .await
     {
       warn!(
         "Failed to record host info for Server {} | {e:#}",

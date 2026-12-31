@@ -153,11 +153,14 @@ fn handle_request(
       };
 
     let resolve_response = async {
-      let response =
-        match request.resolve(&Args { core, id: channel }).await {
-          Ok(res) => res,
-          Err(e) => (&e).encode(),
-        };
+      let response = match crate::signed::check_request(&request) {
+        Ok(()) => request.resolve(&Args { core, id: channel }).await,
+        Err(e) => Err(e),
+      };
+      let response = match response {
+        Ok(res) => res,
+        Err(e) => (&e).encode(),
+      };
       if let Err(e) = sender.send_response(channel, response).await {
         error!("Failed to send response over channel | {e:?}");
       }

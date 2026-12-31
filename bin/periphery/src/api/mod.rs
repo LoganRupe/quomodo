@@ -68,6 +68,7 @@ pub enum PeripheryRequest {
   InspectBuildImages(InspectBuildImages),
 
   // Stack (Write)
+  GetSignedCommit(GetSignedCommit),
   DeployStack(DeployStack),
   PullStack(PullStack),
   StackUnits(StackUnits),

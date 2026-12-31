@@ -144,6 +144,12 @@ new ID, for example when a package mirror changed, so expect a restart
 then.
 `BatchDeployStack` takes `no_cache` too.
 
+On a Server that only takes [signed deploys](signed-deploys.md), every deploy
+installs the newest signed commit, not the latest one. While the latest files
+are not signed, the Stack shows as `awaiting signature`, and
+`DeployStackIfChanged` returns a finished Update with a `Waiting for a
+signature` stage.
+
 ## One-shot containers
 
 Quadlet runs a container with `--rm`, so a container a timer starts, like

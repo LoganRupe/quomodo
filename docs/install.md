@@ -254,6 +254,7 @@ Repeat on every host that deploys stacks.
 | `/var/lib/quomodo/repos/` | Repo clones |
 | `/var/lib/quomodo/state/` | Deploy state per stack |
 | `/var/lib/quomodo/idmap.json` | The user namespace slice each unit runs on |
+| `/var/lib/quomodo/signed/` | With [signed deploys](signed-deploys.md), the newest signature accepted per stack |
 | `/etc/containers/systemd/<stack>/` | Installed stacks |
 
 Back up `idmap.json` with the host. If it is lost, the next deploy hands out
@@ -383,6 +384,12 @@ Alice's agent keeps the files in the table above under her home instead:
 the config and keys in `~/.config/quomodo/`, repos, state and `idmap.json`
 in `~/.local/share/quomodo/`. Back up her `idmap.json` too.
 
+### Signed deploys
+
+An agent can be set to deploy only commits signed with your key, so that Core
+or the git server alone can't choose what the host runs. It is off by default:
+[signed-deploys.md](signed-deploys.md).
+
 ## First stack
 
 1. If the stack's repo is private, add a git account under Settings, or a
@@ -429,3 +436,7 @@ and Actions, the `__ANY__` branch skips that check, so pull request, status
 and release events, which have no top-level `ref`, run them too. An Action
 gets the payload in `ARGS.WEBHOOK_BODY`, and the pushed branch in
 `ARGS.WEBHOOK_BRANCH` when the payload has a `ref`.
+
+The tags `quomodo-sign` pushes for [signed deploys](signed-deploys.md) also
+run the webhook of the Stack they sign. For a Procedure or an Action, use
+`__ANY__`.
