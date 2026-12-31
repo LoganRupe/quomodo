@@ -20,14 +20,13 @@ use komodo_client::{
     user::{action_user, procedure_user},
   },
 };
-use mogh_resolver::Resolve;
 use uuid::Uuid;
 
 use crate::{
   alert::send_alerts,
   api::execute::{ExecuteArgs, ExecuteRequest},
   config::core_config,
-  helpers::update::init_execution_update,
+  helpers::update::{init_execution_update, resolve_execution},
   state::db_client,
 };
 
@@ -112,13 +111,15 @@ pub fn spawn_schedule_executor() {
                     unreachable!()
                   };
 
-                  if let Err(e) = request
-                    .resolve(&ExecuteArgs {
+                  if let Err(e) = resolve_execution(
+                    request,
+                    &ExecuteArgs {
                       user: action_user().to_owned(),
                       update,
                       task_id: Uuid::new_v4(),
-                    })
-                    .await
+                    },
+                  )
+                  .await
                   {
                     warn!(
                       "Scheduled action run on {id} failed | {e:?}"
@@ -190,13 +191,15 @@ pub fn spawn_schedule_executor() {
                   else {
                     unreachable!()
                   };
-                  if let Err(e) = request
-                    .resolve(&ExecuteArgs {
+                  if let Err(e) = resolve_execution(
+                    request,
+                    &ExecuteArgs {
                       user: procedure_user().to_owned(),
                       update,
                       task_id: Uuid::new_v4(),
-                    })
-                    .await
+                    },
+                  )
+                  .await
                   {
                     warn!(
                       "Scheduled procedure run on {id} failed | {e:?}"

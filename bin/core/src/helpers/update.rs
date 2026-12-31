@@ -3,6 +3,7 @@ use database::mungos::{
   by_id::{find_one_by_id, update_one_by_id},
   mongodb::bson::to_document,
 };
+use formatting::format_serror;
 use komodo_client::entities::{
   Operation, ResourceTarget,
   action::Action,
@@ -16,9 +17,12 @@ use komodo_client::entities::{
   update::{Update, UpdateListItem},
   user::User,
 };
+use mogh_resolver::{HasResponse, Resolve};
 
 use crate::{
-  api::execute::ExecuteRequest, resource, state::db_client,
+  api::execute::{ExecuteArgs, ExecuteRequest},
+  resource,
+  state::db_client,
 };
 
 use super::channel::update_channel;
@@ -94,6 +98,29 @@ pub async fn close_failed_update(
   update.finalize();
   update_update(update.clone()).await?;
   Ok(update)
+}
+
+/// Runs an execution whose update is already stored. If it returns Err,
+/// closes the update before passing the error on.
+pub async fn resolve_execution<R>(
+  request: R,
+  args: &ExecuteArgs,
+) -> mogh_error::Result<Update>
+where
+  R: Resolve<ExecuteArgs>
+    + HasResponse<Response = Update, Error = mogh_error::Error>,
+{
+  let res = request.resolve(args).await;
+  if let Err(e) = &res {
+    let update_id = &args.update.id;
+    let error = format_serror(&(&e.error).into());
+    if let Err(e) = close_failed_update(update_id, error).await {
+      warn!(
+        "Failed to close update {update_id} of failed execution | {e:#}"
+      );
+    }
+  }
+  res
 }
 
 async fn update_list_item(

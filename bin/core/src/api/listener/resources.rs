@@ -20,7 +20,7 @@ use crate::{
     execute::{ExecuteArgs, ExecuteRequest},
     write::WriteArgs,
   },
-  helpers::update::init_execution_update,
+  helpers::update::{init_execution_update, resolve_execution},
   resource,
   stack::signed::{get_signed_commit, takes_only_signed},
 };
@@ -72,14 +72,16 @@ impl RepoExecution for CloneRepo {
     else {
       unreachable!()
     };
-    req
-      .resolve(&ExecuteArgs {
+    resolve_execution(
+      req,
+      &ExecuteArgs {
         user,
         update,
         task_id: Uuid::new_v4(),
-      })
-      .await
-      .map_err(|e| e.error)?;
+      },
+    )
+    .await
+    .map_err(|e| e.error)?;
     Ok(())
   }
 }
@@ -96,14 +98,16 @@ impl RepoExecution for PullRepo {
     else {
       unreachable!()
     };
-    req
-      .resolve(&ExecuteArgs {
+    resolve_execution(
+      req,
+      &ExecuteArgs {
         user,
         update,
         task_id: Uuid::new_v4(),
-      })
-      .await
-      .map_err(|e| e.error)?;
+      },
+    )
+    .await
+    .map_err(|e| e.error)?;
     Ok(())
   }
 }
@@ -199,14 +203,16 @@ impl StackExecution for DeployStack {
       let ExecuteRequest::DeployStack(req) = req else {
         unreachable!()
       };
-      req
-        .resolve(&ExecuteArgs {
+      resolve_execution(
+        req,
+        &ExecuteArgs {
           user,
           update,
           task_id: Uuid::new_v4(),
-        })
-        .await
-        .map_err(|e| e.error)?;
+        },
+      )
+      .await
+      .map_err(|e| e.error)?;
     } else {
       let req =
         ExecuteRequest::DeployStackIfChanged(DeployStackIfChanged {
@@ -350,14 +356,16 @@ impl SyncExecution for RunSync {
     let ExecuteRequest::RunSync(req) = req else {
       unreachable!()
     };
-    req
-      .resolve(&ExecuteArgs {
+    resolve_execution(
+      req,
+      &ExecuteArgs {
         user,
         update,
         task_id: Uuid::new_v4(),
-      })
-      .await
-      .map_err(|e| e.error)?;
+      },
+    )
+    .await
+    .map_err(|e| e.error)?;
     Ok(())
   }
 }
@@ -461,14 +469,16 @@ pub async fn handle_procedure_webhook<B: super::ExtractBranch>(
       let ExecuteRequest::RunProcedure(req) = req else {
         unreachable!()
       };
-      req
-        .resolve(&ExecuteArgs {
+      resolve_execution(
+        req,
+        &ExecuteArgs {
           user,
           update,
           task_id: Uuid::new_v4(),
-        })
-        .await
-        .map_err(|e| e.error)?;
+        },
+      )
+      .await
+      .map_err(|e| e.error)?;
       Ok(())
     })
     .await
@@ -518,14 +528,16 @@ pub async fn handle_action_webhook<B: super::ExtractBranch>(
   let ExecuteRequest::RunAction(req) = req else {
     unreachable!()
   };
-  req
-    .resolve(&ExecuteArgs {
+  resolve_execution(
+    req,
+    &ExecuteArgs {
       user,
       update,
       task_id: Uuid::new_v4(),
-    })
-    .await
-    .map_err(|e| e.error)?;
+    },
+  )
+  .await
+  .map_err(|e| e.error)?;
   Ok(())
 }
 
