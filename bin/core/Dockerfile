@@ -20,7 +20,7 @@ RUN cargo build -p komodo_core --release && \
   cargo strip
 
 # Build UI
-FROM node:22.23-alpine AS ui-builder
+FROM node:22.24-alpine AS ui-builder
 WORKDIR /builder
 COPY ./ui ./ui
 COPY ./client/core/ts ./client
